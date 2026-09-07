@@ -37,7 +37,7 @@ function faceColorMatchApplyHistory() {
 (function () {
     var APP = {
             name: "Face Color Match",
-            version: "0.15.15",
+            version: "0.17.2",
             apiFile: "face-color-api",
             apiHost: "127.0.0.1",
             apiPortSend: 42971,
@@ -1865,7 +1865,7 @@ function faceColorMatchApplyHistory() {
                 deletePresetButton: "Удалить",
                 strengthHelp: "Общая сила применения найденной коррекции. 100% — полный эффект, меньшие значения ослабляют все созданные корректирующие слои как одну группу.",
                 lightnessBalanceHelp: "Приоритет коррекции светлоты по тональному диапазону. 0 = Auto. Отрицательные значения заметнее смещают коррекцию в тени, положительные — в света. Направление осветления или затемнения по-прежнему определяет образец. Крайние положения дополнительно перераспределяют силу между теневой и световой частью гладкой Tone-кривой, сохраняя проверки её безопасности.",
-                protectionBiasHelp: "Баланс точности и сохранности изображения. 0 = Auto. В сторону «Точность» алгоритм сильнее стремится к минимальному ΔE, плавно снижает минимальный требуемый выигрыш и может повышать силу Skin Match до 150%. В крайнем положении LUT принимается при любом измеримом уменьшении ΔE, пока он сохраняет плавность, локальную обратимость и градации. В сторону «Защита» максимальная сила снижается до 60%, а проверки становятся строже.",
+                protectionBiasHelp: "Баланс точности и сохранности изображения. 0 = Auto. Алгоритм сравнивает несколько безопасных вариантов — от глобальных White Balance/Tone до полного residual LUT — и учитывает согласованность освещения между зонами лица. В сторону «Точность» сильнее приоритет минимального ΔE и допускается более сложная модель; в сторону «Защита» при близких результатах чаще выбирается более простая коррекция. Skin Match по-прежнему может усиливаться до 150% в Accuracy и ограничиваться до 60% в Safety.",
                 neutralProtectionHelp: "Защита серых и белых объектов от паразитного оттенка White Balance. 0% — дополнительный LUT не создаётся. При значении выше 0 создаётся Neutral Protect LUT с максимальной геометрически безопасной нейтрализацией, а ползунок линейно управляет прозрачностью его слоя. White Balance сохраняется.",
                 historyApplyMatch: "Face Color Match",
                 updatePresetHelp: "Измерить текущий документ: добавить его к усреднённому эталону или полностью заменить эталон",
@@ -1950,7 +1950,7 @@ function faceColorMatchApplyHistory() {
                 deletePresetButton: "Delete",
                 strengthHelp: "Overall strength of the fitted correction. 100% keeps the full effect; lower values reduce the opacity of the created adjustment group.",
                 lightnessBalanceHelp: "Tonal priority for lightness matching. 0 = Auto. Negative values shift correction more noticeably toward shadows; positive values toward highlights. The reference still determines whether each range is brightened or darkened. The extremes also redistribute strength between the shadow and highlight parts of the smooth Tone curve while keeping all safety checks.",
-                protectionBiasHelp: "Accuracy versus image protection. 0 = Auto. Toward Accuracy, the algorithm prioritizes minimum ΔE, progressively lowers the required gain and may raise Skin Match up to 150%. At maximum Accuracy, any measurable ΔE reduction is accepted while the LUT must remain smooth, locally invertible and gradation-safe. Safety lowers the maximum to 60% and tightens validation.",
+                protectionBiasHelp: "Accuracy versus image protection. 0 = Auto. The algorithm compares several safe candidates, from global White Balance/Tone to the full residual LUT, and also checks illumination coherence across facial zones. Toward Accuracy, lower ΔE and more complex models are favored; toward Safety, simpler corrections win more often when results are close. Skin Match may still rise to 150% in Accuracy and is limited to 60% in Safety.",
                 neutralProtectionHelp: "Protects gray and white objects from unwanted White Balance tint. 0% creates no extra LUT. Above 0, a maximally geometry-safe Neutral Protect LUT is created and the slider linearly controls that layer opacity. White Balance remains active.",
                 historyApplyMatch: "Face Color Match",
                 updatePresetHelp: "Measure the current document: add it to the averaged reference or replace the reference completely",

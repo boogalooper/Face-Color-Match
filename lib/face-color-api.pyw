@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 APP_NAME = "Face Color Match"
-VERSION = "0.15.15"
+VERSION = "0.17.2"
 API_PROTOCOL = 1
 API_HOST = "127.0.0.1"
 API_RECEIVE_PORT = 42971
@@ -794,6 +794,22 @@ SKIN_SEED_DEFS: Dict[str, Tuple[float, float, float, float]] = {
     "forehead_seed": (0.39, 0.23, 0.61, 0.33),
 }
 
+# Narrow diffuse cores used only to estimate the global illuminant.  The
+# ordinary skin zones remain broader for tone/residual fitting.  Avoiding the
+# nose ridge, face boundary and mouth reduces specular, hair and make-up bias.
+ILLUMINATION_ZONE_DEFS: Dict[str, Tuple[float, float, float, float]] = {
+    "forehead": (0.36, 0.22, 0.64, 0.33),
+    "left_cheek": (0.22, 0.49, 0.39, 0.63),
+    "right_cheek": (0.61, 0.49, 0.78, 0.63),
+    "chin": (0.40, 0.72, 0.60, 0.80),
+}
+ILLUMINATION_ZONE_WEIGHTS = {
+    "forehead": 0.78,
+    "left_cheek": 1.00,
+    "right_cheek": 1.00,
+    "chin": 0.36,
+}
+
 
 def _rect_mask(shape: Tuple[int, int], rect: Sequence[float]) -> np.ndarray:
     h, w = shape
@@ -958,6 +974,57 @@ def _skin_mask_from_patch(rgb: np.ndarray, landmarks: Sequence[Sequence[float]])
         "score": 45.0,
     }
 
+def _semantic_illumination_summary_from_pixels(
+    pixels: np.ndarray,
+) -> Optional[Dict[str, Any]]:
+    """Return a robust diffuse-skin summary in linear-light RGB.
+
+    This is only a measurement probe.  Deep shadows, near-specular highlights
+    and chromatic outliers are removed before the median.  The correction later
+    remains global and is never masked to the face.
+    """
+    if pixels is None or pixels.shape[0] < 28:
+        return None
+    rgb = np.asarray(pixels, dtype=np.float64)
+    lab = _lab_array_from_rgb(rgb)
+    l = lab[:, 0]
+    ab = lab[:, 1:3]
+    l_lo = float(np.percentile(l, 18.0))
+    l_hi = float(np.percentile(l, 82.0))
+    ab_center = np.median(ab, axis=0)
+    ab_dist = np.linalg.norm(ab - ab_center.reshape(1, 2), axis=1)
+    ab_cut = max(2.0, float(np.percentile(ab_dist, 82.0)))
+    keep = (l >= l_lo) & (l <= l_hi) & (ab_dist <= ab_cut)
+    if int(np.count_nonzero(keep)) >= 20:
+        rgb = rgb[keep]
+    if rgb.shape[0] < 20:
+        return None
+
+    linear = _srgb_to_linear_array(rgb)
+    linear_med = np.clip(np.median(linear, axis=0), 1e-6, 1.0)
+    srgb_med = _linear_to_srgb_array(linear_med.reshape(1, 3))[0]
+    log_linear = np.log(linear_med)
+    log_chroma = log_linear - float(np.mean(log_linear))
+    linear_samples = np.log(np.clip(linear, 1e-6, 1.0))
+    sample_chroma = linear_samples - np.mean(linear_samples, axis=1, keepdims=True)
+    chroma_dist = np.linalg.norm(sample_chroma - log_chroma.reshape(1, 3), axis=1)
+    exposure_samples = np.mean(linear_samples, axis=1)
+    exposure_center = float(np.median(exposure_samples))
+    exposure_mad = float(np.median(np.abs(exposure_samples - exposure_center)))
+    return {
+        "r": float(srgb_med[0]),
+        "g": float(srgb_med[1]),
+        "b": float(srgb_med[2]),
+        "y": float(0.2126 * srgb_med[0] + 0.7152 * srgb_med[1] + 0.0722 * srgb_med[2]),
+        "count": int(rgb.shape[0]),
+        "spread": float(np.median(chroma_dist) * 100.0),
+        "linear_rgb": [float(v) for v in linear_med],
+        "log_chroma": [float(v) for v in log_chroma],
+        "exposure_log": exposure_center,
+        "exposure_mad": exposure_mad,
+    }
+
+
 def _anchors_from_pixels(pixels: np.ndarray) -> List[Dict[str, Any]]:
     if pixels.shape[0] < 25:
         return []
@@ -1065,10 +1132,26 @@ def _analyze_single_detected_face(
             pixels = _robust_pixels(rgb, zone_mask)
         anchors = _anchors_from_pixels(pixels)
         if anchors:
-            zones[name] = {
+            zone_entry: Dict[str, Any] = {
                 "anchors": anchors,
                 "pixels": int(pixels.shape[0]),
             }
+            core_rect = ILLUMINATION_ZONE_DEFS.get(name)
+            if core_rect is not None and canonical_landmarks:
+                core_geom = _feature_safe_mask(
+                    (h, w),
+                    (
+                        w * core_rect[0], h * core_rect[1],
+                        w * core_rect[2], h * core_rect[3],
+                    ),
+                    canonical_landmarks,
+                )
+                core_mask = ((core_geom > 0) & (skin_mask > 0)).astype(np.uint8)
+                core_pixels = _finalize_skin_pixels(rgb, core_mask, seed_lab)
+                illumination = _semantic_illumination_summary_from_pixels(core_pixels)
+                if illumination is not None:
+                    zone_entry["illumination"] = illumination
+            zones[name] = zone_entry
             all_zone_pixels.append(pixels)
 
     if len(zones) < 2:
@@ -1303,6 +1386,16 @@ def _srgb_to_linear_array(values: np.ndarray) -> np.ndarray:
     return np.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055) ** 2.4)
 
 
+def _linear_to_srgb_array(values: np.ndarray) -> np.ndarray:
+    x = np.clip(np.asarray(values, dtype=np.float64), 0.0, 1.0)
+    encoded = np.where(
+        x <= 0.0031308,
+        12.92 * x,
+        1.055 * np.power(x, 1.0 / 2.4) - 0.055,
+    )
+    return np.clip(encoded * 255.0, 0.0, 255.0)
+
+
 def _linear_to_srgb_scalar(value: float) -> float:
     x = float(np.clip(value, 0.0, 1.0))
     if x <= 0.0031308:
@@ -1410,18 +1503,170 @@ def _rows_after_curve_set(
     return out
 
 
+def _linear_illumination_model(
+    rows: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Estimate one global illuminant/exposure change in linear-light RGB."""
+    disabled = {
+        "used": False,
+        "samples": int(len(rows)),
+        "zones": [],
+        "confidence": 0.0,
+        "coherence": 0.0,
+        "chroma_coherence": 0.0,
+        "exposure_coherence": 0.0,
+        "chroma_dispersion": 0.0,
+        "exposure_dispersion": 0.0,
+        "exposure_ev": 0.0,
+        "log_gains": [0.0, 0.0, 0.0],
+        "gains": [1.0, 1.0, 1.0],
+        "inlier_fraction": 0.0,
+        "chroma_inlier_fraction": 0.0,
+        "exposure_inlier_fraction": 0.0,
+        "joint_inlier_fraction": 0.0,
+        "wb_confidence": 0.0,
+        "trusted_zones": [],
+        "exposure_trusted_zones": [],
+        "trusted_samples": 0,
+        "joint_trusted_samples": 0,
+    }
+    if len(rows) < 2:
+        return disabled
+    try:
+        source = np.asarray([
+            [float(row["target"][key]) for key in ("r", "g", "b")]
+            for row in rows
+        ], dtype=np.float64)
+        reference = np.asarray([
+            _rgb_array_from_lab(
+                _reference_lab_from_anchor(row["reference"]).reshape(1, 3)
+            )[0]
+            for row in rows
+        ], dtype=np.float64)
+        weights = np.asarray([
+            max(1e-4, float(row.get("weight", 1.0)))
+            for row in rows
+        ], dtype=np.float64)
+    except Exception:
+        return disabled
+
+    src_linear = _srgb_to_linear_array(source)
+    ref_linear = _srgb_to_linear_array(reference)
+    ratio = np.log(np.clip(
+        ref_linear / np.maximum(src_linear, 1e-5), 1e-4, 1e4
+    ))
+    exposure = np.mean(ratio, axis=1)
+    chroma = ratio - exposure[:, None]
+    center_chroma = np.asarray([
+        weighted_median(chroma[:, channel], weights)
+        for channel in range(3)
+    ], dtype=np.float64)
+    center_chroma -= float(np.mean(center_chroma))
+    center_exposure = float(weighted_median(exposure, weights))
+
+    chroma_dist = np.linalg.norm(chroma - center_chroma.reshape(1, 3), axis=1)
+    exposure_dist = np.abs(exposure - center_exposure)
+    chroma_dispersion = float(weighted_median(chroma_dist, weights))
+    exposure_dispersion = float(weighted_median(exposure_dist, weights))
+    chroma_inliers = chroma_dist <= 0.095
+    exposure_inliers = exposure_dist <= 0.20
+    chroma_inlier_fraction = float(np.sum(
+        weights[chroma_inliers]
+    ) / max(1e-9, float(np.sum(weights))))
+    exposure_inlier_fraction = float(np.sum(
+        weights[exposure_inliers]
+    ) / max(1e-9, float(np.sum(weights))))
+    joint_inlier_fraction = float(np.sum(
+        weights[chroma_inliers & exposure_inliers]
+    ) / max(1e-9, float(np.sum(weights))))
+
+    chroma_coherence = float(1.0 / (1.0 + (chroma_dispersion / 0.070) ** 2))
+    exposure_coherence = float(1.0 / (1.0 + (exposure_dispersion / 0.18) ** 2))
+    coherence = float(np.clip(
+        0.72 * chroma_coherence + 0.28 * exposure_coherence, 0.0, 1.0
+    ))
+    sample_factor = float(np.clip((len(rows) - 1.0) / 2.0, 0.45, 1.0))
+    # Keep the original overall confidence/need behaviour for compatibility:
+    # exposure disagreement is useful evidence that the pooled face fit may be
+    # biased by directional light.  Only the *trusted WB zones* below ignore
+    # exposure, because Tone (not chromatic WB) is responsible for brightness.
+    confidence = float(np.clip(
+        sample_factor * (0.78 * coherence + 0.22 * joint_inlier_fraction),
+        0.0, 1.0,
+    ))
+    wb_confidence = float(np.clip(
+        sample_factor * (0.82 * chroma_coherence + 0.18 * chroma_inlier_fraction),
+        0.0, 1.0,
+    ))
+    gains = np.exp(center_chroma)
+    gains /= max(1e-9, float(np.exp(np.mean(np.log(np.maximum(gains, 1e-9))))))
+    return {
+        "used": True,
+        "samples": int(len(rows)),
+        "zones": [str(row.get("zone") or "") for row in rows],
+        "confidence": confidence,
+        "coherence": coherence,
+        "chroma_coherence": chroma_coherence,
+        "exposure_coherence": exposure_coherence,
+        "chroma_dispersion": chroma_dispersion,
+        "exposure_dispersion": exposure_dispersion,
+        "exposure_ev": float(center_exposure / math.log(2.0)),
+        "log_gains": [float(v) for v in center_chroma],
+        "gains": [float(v) for v in gains],
+        "inlier_fraction": joint_inlier_fraction,
+        "chroma_inlier_fraction": chroma_inlier_fraction,
+        "exposure_inlier_fraction": exposure_inlier_fraction,
+        "joint_inlier_fraction": joint_inlier_fraction,
+        "wb_confidence": wb_confidence,
+        # WB trusts chromatic agreement only. Exposure inliers are retained as
+        # diagnostics for Tone/domain analysis, not as a gate for colour WB.
+        "trusted_zones": [
+            str(rows[index].get("zone") or "")
+            for index in range(len(rows))
+            if bool(chroma_inliers[index])
+        ],
+        "exposure_trusted_zones": [
+            str(rows[index].get("zone") or "")
+            for index in range(len(rows))
+            if bool(exposure_inliers[index])
+        ],
+        "trusted_samples": int(np.count_nonzero(chroma_inliers)),
+        "joint_trusted_samples": int(np.count_nonzero(
+            chroma_inliers & exposure_inliers
+        )),
+    }
+
+
+def _rows_ab_error(rows: List[Dict[str, Any]]) -> float:
+    if not rows:
+        return 0.0
+    target_lab = _row_target_lab_array(rows)
+    reference_lab = np.asarray([
+        _reference_lab_from_anchor(row["reference"])
+        for row in rows
+    ], dtype=np.float64)
+    errors = np.linalg.norm(target_lab[:, 1:3] - reference_lab[:, 1:3], axis=1)
+    weights = np.asarray([
+        max(1e-4, float(row.get("weight", 1.0)))
+        for row in rows
+    ], dtype=np.float64)
+    return float(np.sum(errors * weights) / max(1e-9, float(np.sum(weights))))
+
+
 def _fit_relative_white_balance(
     rows: List[Dict[str, Any]],
     protection_bias: float = 0.0,
+    illumination_rows: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Fit a restrained reference-relative chromatic adaptation.
+    """Fit pooled WB plus a guarded semantic linear-light alternative.
 
-    The former scene-neutral estimator could remove an intentional warm or cool
-    grade because it never compared the target with the selected reference.
-    This two-parameter fit uses the actual skin correspondences, preserves the
-    geometric mean of the RGB gains and stays close to identity. Tone and the
-    skin LUT remain responsible for luminance and local residual colour.
+    The v0.16 pooled solution is optimized independently and always remains a
+    valid baseline.  A semantic solution may replace it only if it keeps the
+    pooled fit effectively unchanged while explaining coherent anatomical
+    diffuse regions materially better.
     """
+    illumination_rows = illumination_rows or []
+    linear_model = _linear_illumination_model(illumination_rows)
     disabled = {
         "enabled": False,
         "confidence": 0.0,
@@ -1430,7 +1675,9 @@ def _fit_relative_white_balance(
         "candidate_chroma": 0.0,
         "gains": {"r": 1.0, "g": 1.0, "b": 1.0},
         "mean_rgb": {"r": 0.0, "g": 0.0, "b": 0.0},
-        "source": "reference-relative",
+        "source": "reference-relative-pooled",
+        "linear_illumination": linear_model,
+        "semantic_selected": False,
     }
     if len(rows) < 6:
         return disabled
@@ -1452,15 +1699,25 @@ def _fit_relative_white_balance(
     source_linear = _srgb_to_linear_array(source)
     reference_linear = _srgb_to_linear_array(reference)
     log_ratio = np.log(np.clip(
-        reference_linear / np.maximum(source_linear, 1e-5),
-        1e-4,
-        1e4,
+        reference_linear / np.maximum(source_linear, 1e-5), 1e-4, 1e4
     ))
     log_ratio -= np.mean(log_ratio, axis=1, keepdims=True)
-    initial = np.asarray([
+    pooled_initial = np.asarray([
         weighted_median(log_ratio[:, 0], weights),
         weighted_median(log_ratio[:, 2], weights),
     ], dtype=np.float64)
+
+    semantic_logs = np.asarray(
+        linear_model.get("log_gains") or [0.0, 0.0, 0.0], dtype=np.float64
+    )
+    semantic_initial = np.asarray([
+        float(semantic_logs[0]), float(semantic_logs[2])
+    ], dtype=np.float64)
+    semantic_confidence = float(linear_model.get("confidence", 0.0) or 0.0)
+    semantic_coherence = float(linear_model.get("coherence", 0.0) or 0.0)
+    semantic_mix = float(np.clip(
+        semantic_confidence * semantic_coherence, 0.0, 1.0
+    ))
 
     accuracy = _accuracy_profile_mix(protection_bias)
     safety = max(0.0, _normalized_percent_bias(protection_bias))
@@ -1476,47 +1733,185 @@ def _fit_relative_white_balance(
         logs -= float(np.mean(logs))
         return np.exp(logs)
 
-    def score(params: np.ndarray) -> float:
+    def curves_from_params(params: np.ndarray) -> Dict[str, List[List[int]]]:
         gains = gains_from_params(params)
-        wb = {
+        return _white_balance_curves({
             "enabled": True,
             "gains": dict(zip(("r", "g", "b"), gains.tolist())),
-        }
-        candidate_curves = _white_balance_curves(wb)
-        candidate_rows = _rows_after_curve_set(rows, candidate_curves)
-        regularization = (
-            2.2 - 1.75 * accuracy + 1.2 * safety
-        ) * float(np.sum(np.log(gains) ** 2))
-        return float(_rows_delta_e_identity(candidate_rows) + regularization)
+        })
 
-    params = np.clip(initial, -cap, cap)
-    best = score(params)
-    for step in (0.040, 0.020, 0.010, 0.005):
-        changed = True
-        rounds = 0
-        while changed and rounds < 5:
-            changed = False
-            rounds += 1
-            for index in range(2):
+    def regularization(params: np.ndarray) -> float:
+        gains = gains_from_params(params)
+        return float(
+            (2.2 - 1.75 * accuracy + 1.2 * safety)
+            * np.sum(np.log(gains) ** 2)
+        )
+
+    def pooled_score(params: np.ndarray) -> float:
+        candidate_rows = _rows_after_curve_set(rows, curves_from_params(params))
+        return float(_rows_delta_e_identity(candidate_rows) + regularization(params))
+
+    def optimize(start_params: np.ndarray, score_fn) -> Tuple[np.ndarray, float]:
+        params = np.clip(np.asarray(start_params, dtype=np.float64), -cap, cap)
+        best = float(score_fn(params))
+        for step in (0.040, 0.020, 0.010, 0.005):
+            changed = True
+            rounds = 0
+            while changed and rounds < 5:
+                changed = False
+                rounds += 1
+                for index in range(2):
+                    for sign in (-1.0, 1.0):
+                        candidate = params.copy()
+                        candidate[index] = float(np.clip(
+                            candidate[index] + sign * step, -cap, cap
+                        ))
+                        value = float(score_fn(candidate))
+                        if value < best - 1e-8:
+                            params, best, changed = candidate, value, True
+        return params, best
+
+    semantic_inlier_fraction = float(
+        linear_model.get("inlier_fraction", 0.0) or 0.0
+    )
+    # A coherent clean face is already handled very well by the established
+    # pooled fit.  The semantic branch is intended to protect the WB estimate
+    # when one or more anatomical regions disagree (local reflection, mixed
+    # light, make-up contamination, etc.), not to perturb the baseline merely
+    # because a second estimator exists.
+    semantic_need = float(np.clip(
+        (0.94 - semantic_inlier_fraction) / 0.28, 0.0, 1.0
+    ))
+    trusted_zone_names = set(
+        str(name) for name in (linear_model.get("trusted_zones") or [])
+        if str(name)
+    )
+    trusted_illumination_rows = [
+        row for row in illumination_rows
+        if str(row.get("zone") or "") in trusted_zone_names
+    ]
+    semantic_score_weight = (0.26 + 0.10 * safety) * semantic_mix
+    semantic_scale_prior_weight = (0.75 + 0.35 * safety) * semantic_mix
+
+    def semantic_params_from_scale(scale: float) -> np.ndarray:
+        # Preserve the illuminant direction estimated from linear RGB. Only
+        # its scalar strength may move. This avoids inventing a second,
+        # unconstrained chromatic direction while trying to improve face dE.
+        return np.clip(
+            semantic_initial * float(scale), -cap, cap
+        ).astype(np.float64)
+
+    def semantic_scale_score(scale: float) -> float:
+        params = semantic_params_from_scale(scale)
+        value = pooled_score(params)
+        if semantic_score_weight > 1e-9 and trusted_illumination_rows:
+            semantic_after = _rows_after_curve_set(
+                trusted_illumination_rows, curves_from_params(params)
+            )
+            value += semantic_score_weight * _rows_ab_error(semantic_after)
+        value += semantic_scale_prior_weight * (float(scale) - 1.0) ** 2
+        return float(value)
+
+    def optimize_semantic_scale() -> Tuple[np.ndarray, float, float]:
+        scale_min = float(0.72 - 0.08 * accuracy)
+        scale_max = float(1.16 + 0.08 * accuracy - 0.03 * safety)
+        scale = float(np.clip(1.0, scale_min, scale_max))
+        best = float(semantic_scale_score(scale))
+        # Coarse-to-fine one-dimensional search is deterministic and keeps the
+        # candidate on the measured illuminant ray.
+        for step in (0.08, 0.04, 0.02, 0.01):
+            changed = True
+            rounds = 0
+            while changed and rounds < 6:
+                changed = False
+                rounds += 1
                 for sign in (-1.0, 1.0):
-                    candidate = params.copy()
-                    candidate[index] = float(np.clip(
-                        candidate[index] + sign * step,
-                        -cap,
-                        cap,
+                    candidate_scale = float(np.clip(
+                        scale + sign * step, scale_min, scale_max
                     ))
-                    value = score(candidate)
+                    value = float(semantic_scale_score(candidate_scale))
                     if value < best - 1e-8:
-                        params, best, changed = candidate, value, True
+                        scale, best, changed = candidate_scale, value, True
+        return semantic_params_from_scale(scale), best, scale
 
-    gains = gains_from_params(params)
+    pooled_params, _pooled_loss = optimize(pooled_initial, pooled_score)
+    selected_params = pooled_params
+    semantic_selected = False
+    semantic_scale = 1.0
+    pooled_fit_de = float(_rows_delta_e_identity(
+        _rows_after_curve_set(rows, curves_from_params(pooled_params))
+    ))
+    semantic_fit_de = pooled_fit_de
+    pooled_semantic_ab = 0.0
+    semantic_ab = 0.0
+
+    if (
+        semantic_mix >= 0.18
+        and semantic_need > 0.0
+        and len(illumination_rows) >= 3
+        and len(trusted_illumination_rows) >= 3
+        and float(np.linalg.norm(semantic_initial)) >= 0.002
+    ):
+        semantic_params, _semantic_loss, semantic_scale = optimize_semantic_scale()
+        semantic_fit_de = float(_rows_delta_e_identity(
+            _rows_after_curve_set(rows, curves_from_params(semantic_params))
+        ))
+        pooled_semantic_ab = float(_rows_ab_error(
+            _rows_after_curve_set(
+                trusted_illumination_rows, curves_from_params(pooled_params)
+            )
+        ))
+        semantic_ab = float(_rows_ab_error(
+            _rows_after_curve_set(
+                trusted_illumination_rows, curves_from_params(semantic_params)
+            )
+        ))
+
+        # Safety may trade a very small amount of pooled face dE for a much
+        # more coherent physical illuminant. Accuracy does the opposite.
+        fit_tolerance = float(
+            0.010
+            + 0.38 * semantic_need
+            + 0.08 * safety * semantic_need
+        )
+        required_ab_gain = float(
+            0.05 + 0.10 * (1.0 - semantic_need)
+        )
+        semantic_selected = bool(
+            semantic_fit_de <= pooled_fit_de + fit_tolerance
+            and semantic_ab <= pooled_semantic_ab - required_ab_gain
+        )
+        if semantic_selected:
+            selected_params = semantic_params
+
+    gains = gains_from_params(selected_params)
     max_deviation = float(np.max(np.abs(gains - 1.0)))
     result = dict(disabled)
     result.update({
         "enabled": bool(max_deviation >= 0.004),
-        "confidence": 1.0,
+        "confidence": float(
+            max(0.25, semantic_confidence)
+            if semantic_selected and max_deviation >= 0.004 else 1.0
+        ),
         "strength": 1.0,
         "gains": dict(zip(("r", "g", "b"), gains.tolist())),
+        "source": (
+            "semantic-linear-guarded" if semantic_selected
+            else "reference-relative-pooled"
+        ),
+        "pooled_initial": [float(v) for v in pooled_initial],
+        "semantic_initial": [float(v) for v in semantic_initial],
+        "semantic_mix": semantic_mix,
+        "semantic_need": semantic_need,
+        "semantic_inlier_fraction": semantic_inlier_fraction,
+        "semantic_trusted_samples": int(len(trusted_illumination_rows)),
+        "semantic_scale": float(semantic_scale),
+        "semantic_selected": bool(semantic_selected),
+        "pooled_fit_delta_e": pooled_fit_de,
+        "semantic_fit_delta_e": semantic_fit_de,
+        "pooled_semantic_ab": pooled_semantic_ab,
+        "semantic_ab": semantic_ab,
+        "linear_illumination": linear_model,
     })
     return result
 
@@ -3459,6 +3854,103 @@ def _correspondence_stability(
     return float(1.0 / (1.0 + spread / 28.0))
 
 
+def _zone_illumination_anchor(zone: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Read a measured diffuse-zone summary or derive one from old anchors."""
+    measured = zone.get("illumination") or {}
+    try:
+        if all(np.isfinite(float(measured[key])) for key in ("r", "g", "b")):
+            result = dict(measured)
+            result.setdefault("q", 0.50)
+            result.setdefault("count", int(zone.get("pixels", 0) or 0))
+            result.setdefault("spread", 2.0)
+            return result
+    except (KeyError, TypeError, ValueError):
+        pass
+
+    anchors = []
+    for item in zone.get("anchors") or []:
+        try:
+            q = float(item.get("q", 0.0))
+            rgb = [float(item[key]) for key in ("r", "g", "b")]
+        except (KeyError, TypeError, ValueError):
+            continue
+        if 0.30 <= q <= 0.80 and all(np.isfinite(rgb)):
+            anchors.append((q, item, rgb))
+    if len(anchors) < 2:
+        return None
+
+    rgb = np.asarray([item[2] for item in anchors], dtype=np.float64)
+    linear = _srgb_to_linear_array(rgb)
+    q_weights = np.asarray([
+        1.0 - min(0.75, abs(item[0] - 0.56) * 1.5)
+        for item in anchors
+    ], dtype=np.float64)
+    linear_med = np.asarray([
+        weighted_median(linear[:, channel], q_weights)
+        for channel in range(3)
+    ], dtype=np.float64)
+    linear_med = np.clip(linear_med, 1e-6, 1.0)
+    srgb = _linear_to_srgb_array(linear_med.reshape(1, 3))[0]
+    spread = float(np.average([
+        max(0.0, float(item[1].get("spread", 0.0)))
+        for item in anchors
+    ], weights=q_weights))
+    return {
+        "q": 0.50,
+        "r": float(srgb[0]),
+        "g": float(srgb[1]),
+        "b": float(srgb[2]),
+        "y": float(0.2126 * srgb[0] + 0.7152 * srgb[1] + 0.0722 * srgb[2]),
+        "count": int(sum(int(item[1].get("count", 0) or 0) for item in anchors)),
+        "spread": spread,
+        "derived_from_anchors": True,
+    }
+
+
+def _build_semantic_illumination_rows(
+    target: Dict[str, Any],
+    reference: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """Build diffuse linear-light correspondences for reliable face geometry.
+
+    The semantic rectangles have anatomical meaning only after landmark-based
+    normalization.  A detector/crop fallback without trustworthy landmarks
+    therefore uses the established pooled matcher instead of pretending that
+    fixed rectangles are comparable facial regions.
+    """
+    if not bool((target.get("face") or {}).get("normalized")):
+        return []
+    if not bool((reference.get("face") or {}).get("normalized")):
+        return []
+
+    target_zones = target.get("zones") or {}
+    reference_zones = reference.get("zones") or {}
+    rows: List[Dict[str, Any]] = []
+    for zone_name in ILLUMINATION_ZONE_DEFS:
+        target_anchor = _zone_illumination_anchor(target_zones.get(zone_name) or {})
+        reference_anchor = _zone_illumination_anchor(reference_zones.get(zone_name) or {})
+        if target_anchor is None or reference_anchor is None:
+            continue
+        stability = _correspondence_stability(target_anchor, reference_anchor)
+        measured = not (
+            target_anchor.get("derived_from_anchors")
+            or reference_anchor.get("derived_from_anchors")
+        )
+        measured_bonus = 1.0 if measured else 0.78
+        rows.append({
+            "zone": str(zone_name),
+            "q": 0.50,
+            "target": target_anchor,
+            "reference": reference_anchor,
+            "weight": float(ILLUMINATION_ZONE_WEIGHTS.get(zone_name, 0.5))
+                * stability * measured_bonus,
+            "illumination_source": (
+                "measured-core" if measured else "legacy-anchor-derived"
+            ),
+        })
+    return rows
+
+
 def _build_pooled_fit_rows(
     target: Dict[str, Any],
     reference: Dict[str, Any],
@@ -3522,6 +4014,7 @@ def build_match_datasets(
     """
     fit_rows = _build_pooled_fit_rows(target, reference)
     validation_rows = _build_manifold_validation_rows(target, reference)
+    illumination_rows = _build_semantic_illumination_rows(target, reference)
     try:
         legacy_rows = build_correspondences(target, reference)
     except ApiError as exc:
@@ -3534,6 +4027,7 @@ def build_match_datasets(
             "fit_rows": fit_rows,
             "validation_rows": validation_rows,
             "legacy_zone_rows": legacy_rows,
+            "illumination_rows": illumination_rows,
             "mode": "pooled-skin-manifold",
         }
 
@@ -3548,6 +4042,7 @@ def build_match_datasets(
         "fit_rows": fallback,
         "validation_rows": [dict(row) for row in fallback],
         "legacy_zone_rows": legacy_rows,
+        "illumination_rows": illumination_rows,
         "mode": "legacy-zone-fallback",
     }
 
@@ -4758,6 +5253,621 @@ def _curve_set_is_identity(
     return all(_curve_is_identity(curves.get(name)) for name in ("composite", "red", "green", "blue"))
 
 
+def _row_target_lab_array(rows: List[Dict[str, Any]]) -> np.ndarray:
+    if not rows:
+        return np.empty((0, 3), dtype=np.float64)
+    rgb = np.asarray([
+        [float(row["target"][key]) for key in ("r", "g", "b")]
+        for row in rows
+    ], dtype=np.float64)
+    return _lab_array_from_rgb(rgb)
+
+
+def _domain_shift_diagnostics(
+    fit_rows: List[Dict[str, Any]],
+    validation_rows: List[Dict[str, Any]],
+    legacy_rows: List[Dict[str, Any]],
+    illumination_rows: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Estimate whether target/reference differences look globally explainable.
+
+    Faces are used only as a measurement probe. The result is not a spatial
+    mask: WB and Tone remain global Photoshop corrections. Zone-to-zone legacy
+    correspondences are preferred for illumination coherence because they
+    compare like facial regions. If they are unavailable, pooled fit rows are
+    the safe fallback; manifold validation rows must not be used for this
+    purpose because their per-zone target samples intentionally point to one
+    pooled reference anchor and would turn normal facial variation into a false
+    illumination mismatch.
+    """
+    illumination_rows = illumination_rows or []
+    if len(illumination_rows) >= 3:
+        probe_rows = illumination_rows
+        probe_mode = "semantic-diffuse-linear"
+    elif len(legacy_rows) >= 6:
+        probe_rows = legacy_rows
+        probe_mode = "zone-to-zone"
+    elif len(fit_rows) >= 4:
+        probe_rows = fit_rows
+        probe_mode = "pooled-fit"
+    else:
+        probe_rows = []
+        probe_mode = "none"
+
+    wb_dispersion = 0.0
+    wb_inlier_fraction = 1.0
+    wb_coherence = 1.0
+    if len(probe_rows) >= 2:
+        source = np.asarray([
+            [float(row["target"][key]) for key in ("r", "g", "b")]
+            for row in probe_rows
+        ], dtype=np.float64)
+        reference = np.asarray([
+            _rgb_array_from_lab(
+                _reference_lab_from_anchor(row["reference"]).reshape(1, 3)
+            )[0]
+            for row in probe_rows
+        ], dtype=np.float64)
+        weights = np.asarray([
+            max(1e-4, float(row.get("weight", 1.0)))
+            for row in probe_rows
+        ], dtype=np.float64)
+        src_linear = _srgb_to_linear_array(source)
+        ref_linear = _srgb_to_linear_array(reference)
+        ratios = np.log(np.clip(
+            ref_linear / np.maximum(src_linear, 1e-5), 1e-4, 1e4
+        ))
+        # Remove exposure. The remaining R/G and B/G displacement is the part
+        # that a single global illuminant / white-balance model should explain.
+        ratios -= np.mean(ratios, axis=1, keepdims=True)
+        vectors = ratios[:, [0, 2]]
+        center = np.asarray([
+            weighted_median(vectors[:, 0], weights),
+            weighted_median(vectors[:, 1], weights),
+        ], dtype=np.float64)
+        distances = np.linalg.norm(vectors - center.reshape(1, 2), axis=1)
+        wb_dispersion = float(weighted_median(distances, weights))
+        wb_inlier_fraction = float(
+            np.sum(weights[distances <= 0.10]) / max(1e-9, float(np.sum(weights)))
+        )
+        dispersion_score = 1.0 / (1.0 + (wb_dispersion / 0.075) ** 2)
+        wb_coherence = float(np.clip(
+            0.72 * dispersion_score + 0.28 * wb_inlier_fraction,
+            0.0,
+            1.0,
+        ))
+
+    # Spatial structure can only be judged from true zone-to-zone pairs.
+    spatial_mismatch = 0.0
+    spatial_match = 1.0
+    spatial_samples = 0
+    if len(legacy_rows) >= 6:
+        by_q: Dict[float, List[Tuple[str, np.ndarray, np.ndarray, float]]] = {}
+        for row in legacy_rows:
+            try:
+                q = round(float(row.get("q", 0.0)), 2)
+                zone = str(row.get("zone") or "")
+                target_lab = _lab_array_from_rgb(np.asarray([[
+                    float(row["target"][key]) for key in ("r", "g", "b")
+                ]], dtype=np.float64))[0]
+                ref_lab = _reference_lab_from_anchor(row["reference"])
+                weight = max(1e-4, float(row.get("weight", 1.0)))
+            except Exception:
+                continue
+            by_q.setdefault(q, []).append((zone, target_lab, ref_lab, weight))
+
+        mismatches: List[float] = []
+        mismatch_weights: List[float] = []
+        for items in by_q.values():
+            for i in range(len(items)):
+                for j in range(i + 1, len(items)):
+                    if items[i][0] == items[j][0]:
+                        continue
+                    target_delta = items[i][1] - items[j][1]
+                    ref_delta = items[i][2] - items[j][2]
+                    residual = target_delta - ref_delta
+                    value = math.sqrt(
+                        float(np.sum(residual[1:3] ** 2))
+                        + (0.35 * float(residual[0])) ** 2
+                    )
+                    mismatches.append(value)
+                    mismatch_weights.append(math.sqrt(items[i][3] * items[j][3]))
+        if mismatches:
+            spatial_samples = len(mismatches)
+            spatial_mismatch = float(weighted_median(mismatches, mismatch_weights))
+            spatial_match = float(1.0 / (1.0 + (spatial_mismatch / 5.5) ** 2))
+
+    quantile_irregularity = 0.0
+    quantile_smoothness = 1.0
+    if len(fit_rows) >= 5:
+        ordered = sorted(fit_rows, key=lambda row: float(row.get("q", 0.0)))
+        q = np.asarray([float(row.get("q", 0.0)) for row in ordered], dtype=np.float64)
+        src = _row_target_lab_array(ordered)
+        ref = np.asarray([
+            _reference_lab_from_anchor(row["reference"])
+            for row in ordered
+        ], dtype=np.float64)
+        desired = ref - src
+        residuals: List[float] = []
+        for i in range(1, len(ordered) - 1):
+            span = float(q[i + 1] - q[i - 1])
+            if span <= 1e-6:
+                continue
+            t = float((q[i] - q[i - 1]) / span)
+            predicted = desired[i - 1] + t * (desired[i + 1] - desired[i - 1])
+            delta = desired[i] - predicted
+            residuals.append(math.sqrt(
+                (0.45 * float(delta[0])) ** 2
+                + float(delta[1]) ** 2
+                + float(delta[2]) ** 2
+            ))
+        if residuals:
+            quantile_irregularity = float(np.median(np.asarray(residuals)))
+            quantile_smoothness = float(
+                1.0 / (1.0 + (quantile_irregularity / 3.0) ** 2)
+            )
+
+    components: List[Tuple[float, float]] = []
+    if probe_rows:
+        components.append((wb_coherence, 0.60))
+    if spatial_samples:
+        components.append((spatial_match, 0.24))
+    if len(fit_rows) >= 5:
+        components.append((quantile_smoothness, 0.16))
+    if components:
+        total_weight = sum(weight for _, weight in components)
+        compatibility = float(np.clip(
+            sum(value * weight for value, weight in components)
+            / max(1e-9, total_weight),
+            0.0,
+            1.0,
+        ))
+    else:
+        compatibility = 1.0
+
+    if compatibility >= 0.78:
+        level = "low"
+    elif compatibility >= 0.55:
+        level = "moderate"
+    elif compatibility >= 0.34:
+        level = "high"
+    else:
+        level = "severe"
+
+    return {
+        "compatibility": compatibility,
+        "level": level,
+        "illumination_probe_mode": probe_mode,
+        "wb_coherence": wb_coherence,
+        "wb_log_chroma_dispersion": wb_dispersion,
+        "wb_inlier_fraction": wb_inlier_fraction,
+        "spatial_structure_match": spatial_match,
+        "spatial_structure_mismatch": spatial_mismatch,
+        "spatial_samples": int(spatial_samples),
+        "quantile_smoothness": quantile_smoothness,
+        "quantile_irregularity": quantile_irregularity,
+    }
+
+
+def _appearance_structure_stats(
+    before_rows: List[Dict[str, Any]],
+    after_rows: List[Dict[str, Any]],
+) -> Dict[str, float]:
+    """Measure damage to the face's internal colour/tonal relationships.
+
+    A coherent global hue rotation and a bounded uniform chroma scale are free
+    enough to represent legitimate global colour correction, but arbitrary
+    2x2 affine matrices are not: shear, reflection and chroma collapse must not
+    be able to explain away structural damage. Lightness is treated similarly
+    with a positive bounded contrast scale, so flattening all zone differences
+    cannot score as perfect preservation.
+    """
+    empty = {
+        "penalty": 0.0,
+        "ab_mean_residual": 0.0,
+        "ab_p90_residual": 0.0,
+        "ab_scale": 1.0,
+        "ab_scale_penalty": 0.0,
+        "ab_distance_ratio": 1.0,
+        "l_mean_residual": 0.0,
+        "l_scale": 1.0,
+        "l_scale_penalty": 0.0,
+        "ordering_flip_fraction": 0.0,
+        "pairs": 0.0,
+    }
+    if len(before_rows) < 3 or len(before_rows) != len(after_rows):
+        return dict(empty)
+
+    before_lab = _row_target_lab_array(before_rows)
+    after_lab = _row_target_lab_array(after_rows)
+    weights = np.asarray([
+        max(1e-4, float(row.get("weight", 1.0)))
+        for row in before_rows
+    ], dtype=np.float64)
+
+    pair_set: set[Tuple[int, int]] = set()
+    by_q: Dict[float, List[int]] = {}
+    by_zone: Dict[str, List[int]] = {}
+    for index, row in enumerate(before_rows):
+        q = round(float(row.get("q", 0.0)), 2)
+        zone = str(row.get("zone") or "")
+        by_q.setdefault(q, []).append(index)
+        by_zone.setdefault(zone, []).append(index)
+    for indexes in by_q.values():
+        for i in range(len(indexes)):
+            for j in range(i + 1, len(indexes)):
+                pair_set.add((indexes[i], indexes[j]))
+    for indexes in by_zone.values():
+        ordered = sorted(indexes, key=lambda idx: float(before_rows[idx].get("q", 0.0)))
+        for i in range(len(ordered) - 1):
+            pair_set.add((ordered[i], ordered[i + 1]))
+
+    if len(pair_set) < 2:
+        out = dict(empty)
+        out["pairs"] = float(len(pair_set))
+        return out
+
+    pairs = sorted(pair_set)
+    x_ab = np.asarray([before_lab[i, 1:3] - before_lab[j, 1:3] for i, j in pairs])
+    y_ab = np.asarray([after_lab[i, 1:3] - after_lab[j, 1:3] for i, j in pairs])
+    x_l = np.asarray([before_lab[i, 0] - before_lab[j, 0] for i, j in pairs])
+    y_l = np.asarray([after_lab[i, 0] - after_lab[j, 0] for i, j in pairs])
+    pair_weights = np.asarray([
+        math.sqrt(weights[i] * weights[j]) for i, j in pairs
+    ], dtype=np.float64)
+
+    # Weighted orientation-preserving 2-D Procrustes fit: Y ~= s * X * R.
+    # The positive scale is deliberately bounded. In particular s=0 is no
+    # longer a valid "perfect" explanation for chroma collapse.
+    x_norm = np.linalg.norm(x_ab, axis=1)
+    reliable_ab = x_norm >= 0.75
+    if np.count_nonzero(reliable_ab) >= 2:
+        xa = x_ab[reliable_ab]
+        ya = y_ab[reliable_ab]
+        wa = pair_weights[reliable_ab]
+        sw = np.sqrt(np.maximum(wa, 1e-8))
+        try:
+            cross = (xa * sw[:, None]).T @ (ya * sw[:, None])
+            u, _singular, vt = np.linalg.svd(cross, full_matrices=False)
+            rotation = u @ vt
+            if np.linalg.det(rotation) < 0.0:
+                u[:, -1] *= -1.0
+                rotation = u @ vt
+            rotated = xa @ rotation
+            denom = float(np.sum(wa * np.sum(xa * xa, axis=1)))
+            raw_ab_scale = (
+                float(np.sum(wa * np.sum(rotated * ya, axis=1)) / denom)
+                if denom > 1e-9 else 1.0
+            )
+        except np.linalg.LinAlgError:
+            rotation = np.eye(2, dtype=np.float64)
+            raw_ab_scale = 1.0
+            rotated = xa
+
+        # A broad range is allowed because a real global colour correction may
+        # legitimately change saturation. Values outside it are treated as
+        # structural compression/expansion rather than free model parameters.
+        ab_scale = float(np.clip(raw_ab_scale, 0.50, 1.85))
+        ab_prediction = ab_scale * rotated
+        ab_residual = np.linalg.norm(ya - ab_prediction, axis=1)
+        ab_mean = float(np.average(ab_residual, weights=wa))
+        ab_p90 = float(np.percentile(ab_residual, 90.0))
+        y_norm = np.linalg.norm(ya, axis=1)
+        ab_ratio = float(weighted_median(
+            y_norm / np.maximum(np.linalg.norm(xa, axis=1), 1e-6), wa
+        ))
+        ab_scale_penalty = float(
+            max(0.0, 0.50 - raw_ab_scale) / 0.50
+            + max(0.0, raw_ab_scale - 1.85) / 1.85
+        )
+    else:
+        ab_mean = 0.0
+        ab_p90 = 0.0
+        ab_scale = 1.0
+        ab_ratio = 1.0
+        ab_scale_penalty = 0.0
+
+    # Preserve useful tonal ordering and contrast. A bounded positive scale is
+    # allowed, but collapse to one lightness value or contrast inversion is not.
+    reliable_l = np.abs(x_l) >= 1.0
+    if np.any(reliable_l):
+        xl = x_l[reliable_l]
+        yl = y_l[reliable_l]
+        wl = pair_weights[reliable_l]
+        denom = float(np.sum(wl * xl * xl))
+        raw_l_scale = (
+            float(np.sum(wl * xl * yl) / denom)
+            if denom > 1e-9 else 1.0
+        )
+        l_scale = float(np.clip(raw_l_scale, 0.45, 1.80))
+        l_residual = np.abs(yl - l_scale * xl)
+        l_mean = float(np.average(l_residual, weights=wl))
+        l_scale_penalty = float(
+            max(0.0, 0.45 - raw_l_scale) / 0.45
+            + max(0.0, raw_l_scale - 1.80) / 1.80
+        )
+        flips = (xl * yl) < 0.0
+        ordering_flip = float(
+            np.sum(wl[flips]) / max(1e-9, float(np.sum(wl)))
+        )
+    else:
+        l_scale = 1.0
+        l_mean = 0.0
+        l_scale_penalty = 0.0
+        ordering_flip = 0.0
+
+    penalty = float(
+        0.50 * ab_mean
+        + 0.16 * ab_p90
+        + 0.12 * l_mean
+        + 1.55 * ab_scale_penalty
+        + 1.15 * l_scale_penalty
+        + 2.4 * ordering_flip
+    )
+    return {
+        "penalty": penalty,
+        "ab_mean_residual": ab_mean,
+        "ab_p90_residual": ab_p90,
+        "ab_scale": ab_scale,
+        "ab_scale_penalty": ab_scale_penalty,
+        "ab_distance_ratio": ab_ratio,
+        "l_mean_residual": l_mean,
+        "l_scale": l_scale,
+        "l_scale_penalty": l_scale_penalty,
+        "ordering_flip_fraction": ordering_flip,
+        "pairs": float(len(pairs)),
+    }
+
+
+def _simplify_skin_model(
+    model: Dict[str, Any],
+    tone_used: bool,
+) -> Dict[str, Any]:
+    """Collapse the flexible skin model to one global L/C/H residual.
+
+    This is the middle candidate between global WB+Tone and the full L-dependent
+    model.  It keeps the existing colour-gamut gating but removes all local RBF
+    freedom and all brightness-dependent hue/chroma bending.
+    """
+    out = dict(model)
+    l_nodes = np.asarray(model["l_nodes"], dtype=np.float64).copy()
+    node_weights = np.asarray(
+        model.get("node_weights", np.ones_like(l_nodes)), dtype=np.float64
+    )
+    dl = np.asarray(model.get("delta_l", np.zeros_like(l_nodes)), dtype=np.float64)
+    dlogc = np.asarray(
+        model.get("log_chroma_gain", np.zeros_like(l_nodes)), dtype=np.float64
+    )
+    dh = np.asarray(model.get("delta_h", np.zeros_like(l_nodes)), dtype=np.float64)
+    dl_value = float(np.clip(
+        weighted_median(dl, node_weights),
+        -1.5 if tone_used else -2.3,
+        1.5 if tone_used else 2.3,
+    ))
+    logc_value = float(np.clip(
+        weighted_median(dlogc, node_weights),
+        math.log(0.60),
+        math.log(1.70),
+    ))
+    hue_value = float(np.clip(
+        weighted_median(dh, node_weights),
+        -math.radians(10.0),
+        math.radians(10.0),
+    ))
+    out["l_nodes"] = l_nodes
+    out["delta_l"] = np.full_like(l_nodes, dl_value)
+    out["log_chroma_gain"] = np.full_like(l_nodes, logc_value)
+    out["delta_h"] = np.full_like(l_nodes, hue_value)
+    out["rbf_residuals"] = np.zeros_like(
+        np.asarray(model.get("rbf_residuals"), dtype=np.float64)
+    )
+    out["colour_model"] = "GlobalLChResidual"
+    out["simplified"] = True
+    return out
+
+
+def _architecture_candidate_score(
+    candidate: Dict[str, Any],
+    base_validation_rows: List[Dict[str, Any]],
+    before_fit_de: float,
+    domain: Dict[str, Any],
+    protection_bias: float,
+) -> Dict[str, Any]:
+    fit_de = float(_rows_delta_e_identity(candidate["fit_rows"]))
+    validation_de = float(_rows_delta_e_identity(candidate["validation_rows"]))
+    structure = _appearance_structure_stats(
+        base_validation_rows, candidate["validation_rows"]
+    )
+    candidate_domain = candidate.get("domain") or domain
+    compatibility = float(np.clip(
+        candidate_domain.get("compatibility", 1.0), 0.0, 1.0
+    ))
+    accuracy = _accuracy_profile_mix(protection_bias)
+    safety = max(0.0, _normalized_percent_bias(protection_bias))
+    complexity = float(candidate.get("complexity", 0.0))
+    protection = _protection_profile(protection_bias, 0.0)
+
+    perceptual = 0.55 * fit_de + 0.45 * validation_de
+    domain_scale = float(np.clip(0.35 * before_fit_de, 1.4, 5.0))
+    domain_penalty = (
+        complexity
+        * ((1.0 - compatibility) ** 1.35)
+        * domain_scale
+        * (1.0 - 0.52 * accuracy + 0.35 * safety)
+    )
+    structure_penalty = (
+        float(structure["penalty"])
+        * (0.24 - 0.07 * accuracy + 0.10 * safety)
+    )
+    collateral_penalty = float(
+        protection["score_collateral_weight"]
+        * _collateral_penalty(candidate.get("collateral") or {}, False)
+    )
+    geometry_penalty = float(
+        (0.72 - 0.56 * accuracy + 0.34 * safety)
+        * _lut_geometry_penalty(candidate.get("geometry") or _identity_geometry_stats())
+    )
+    score = float(
+        perceptual
+        + domain_penalty
+        + structure_penalty
+        + collateral_penalty
+        + geometry_penalty
+    )
+    return {
+        "name": str(candidate.get("name") or "candidate"),
+        "score": score,
+        "fit_delta_e": fit_de,
+        "validation_delta_e": validation_de,
+        "perceptual_delta_e": perceptual,
+        "domain_compatibility": compatibility,
+        "domain_penalty": float(domain_penalty),
+        "structure_penalty": float(structure_penalty),
+        "collateral_penalty": collateral_penalty,
+        "geometry_penalty": geometry_penalty,
+        "structure": structure,
+        "complexity": complexity,
+    }
+
+
+def _identity_preference_evidence(
+    identity_candidate: Dict[str, Any],
+    corrected_candidate: Dict[str, Any],
+    protection_bias: float,
+) -> Dict[str, Any]:
+    """Return whether a near-best correction is too meaningful for Identity.
+
+    This is intentionally based on absolute measured ΔE improvement, not on
+    the width of the architecture near-best window.  The correction must also
+    improve independent spatial validation, so zero complexity never wins over
+    a small but confirmed safe correction merely because the source/reference
+    distance is large.
+    """
+    accuracy_mix = _accuracy_profile_mix(protection_bias)
+    safety = max(0.0, _normalized_percent_bias(protection_bias))
+    gain_threshold = float(
+        0.08
+        * (1.0 - 0.50 * accuracy_mix)
+        * (1.0 + 0.50 * safety)
+    )
+    validation_gain_floor = float(max(0.015, 0.25 * gain_threshold))
+
+    identity_fit_de = float(_rows_delta_e_identity(identity_candidate["fit_rows"]))
+    identity_validation_de = float(
+        _rows_delta_e_identity(identity_candidate["validation_rows"])
+    )
+    candidate_fit_de = float(
+        _rows_delta_e_identity(corrected_candidate["fit_rows"])
+    )
+    candidate_validation_de = float(
+        _rows_delta_e_identity(corrected_candidate["validation_rows"])
+    )
+    identity_perceptual_de = float(
+        0.55 * identity_fit_de + 0.45 * identity_validation_de
+    )
+    candidate_perceptual_de = float(
+        0.55 * candidate_fit_de + 0.45 * candidate_validation_de
+    )
+    measured_gain = float(identity_perceptual_de - candidate_perceptual_de)
+    validation_gain = float(identity_validation_de - candidate_validation_de)
+    confirmed = bool(
+        measured_gain > gain_threshold
+        and validation_gain >= validation_gain_floor
+    )
+    return {
+        "confirmed": confirmed,
+        "gain": measured_gain,
+        "validation_gain": validation_gain,
+        "gain_threshold": gain_threshold,
+        "validation_gain_floor": validation_gain_floor,
+    }
+
+
+def _architecture_candidate_export_safety(
+    candidate: Dict[str, Any],
+    fit_rows: List[Dict[str, Any]],
+    validation_rows: List[Dict[str, Any]],
+    protection_bias: float,
+    skin_minimum_gain: float,
+) -> Tuple[bool, Dict[str, Any]]:
+    """Final deterministic veto used *before* architecture selection.
+
+    A joint WB/Tone/Skin solution is indivisible here. If its skin LUT fails a
+    final gate, the whole candidate is rejected and the selector chooses the
+    next already-safe architecture. We never strip Skin from jointly optimized
+    WB/Tone because the LUT may be compensating those global parameters.
+    """
+    skin_lut = candidate.get("skin_lut")
+    if skin_lut is None:
+        return True, {
+            "safe": True,
+            "reason": "global-only",
+            "fit_gain": 0.0,
+            "incremental_validation_safe": True,
+            "overall_validation_safe": True,
+        }
+
+    global_fit = _rows_after_pipeline(
+        fit_rows,
+        candidate.get("wb_curves"),
+        candidate.get("neutral_lut"),
+        float(candidate.get("neutral_strength", 0.0) or 0.0),
+        candidate.get("tone_curve"),
+        None,
+    )
+    global_validation = _rows_after_pipeline(
+        validation_rows,
+        candidate.get("wb_curves"),
+        candidate.get("neutral_lut"),
+        float(candidate.get("neutral_strength", 0.0) or 0.0),
+        candidate.get("tone_curve"),
+        None,
+    )
+    final_fit = candidate["fit_rows"]
+    final_validation = candidate["validation_rows"]
+    protection = _protection_profile(protection_bias, skin_minimum_gain)
+    fit_stats = _stage_stats(global_fit, final_fit)
+    incremental_validation_safe, incremental_validation_stats = _validation_stage_is_safe(
+        global_validation, final_validation, protection_bias, "skin"
+    )
+    overall_validation_safe, overall_validation_stats = _validation_stage_is_safe(
+        validation_rows, final_validation, protection_bias, "skin"
+    )
+    collateral = candidate.get("collateral") or {}
+    geometry = candidate.get("geometry") or _identity_geometry_stats()
+    incremental_structure = _appearance_structure_stats(
+        global_validation, final_validation
+    )
+    catastrophic_structure = bool(
+        float(incremental_structure.get("ab_scale_penalty", 0.0)) > 0.70
+        or float(incremental_structure.get("l_scale_penalty", 0.0)) > 0.75
+        or float(incremental_structure.get("ordering_flip_fraction", 0.0)) > 0.45
+    )
+    safe = bool(
+        fit_stats["gain"] + 1e-9 >= max(0.0, float(skin_minimum_gain))
+        and fit_stats["nonworse_fraction"] >= protection["final_nonworse"]
+        and fit_stats["p75_worsening"] <= protection["final_p75"]
+        and incremental_validation_safe
+        and overall_validation_safe
+        and not catastrophic_structure
+        and not _collateral_is_catastrophic(collateral, False, protection_bias)
+        and _lut_geometry_is_safe(geometry, protection_bias)
+    )
+    return safe, {
+        "safe": safe,
+        "reason": "ok" if safe else "skin-final-gate",
+        "fit_gain": float(fit_stats["gain"]),
+        "fit_nonworse_fraction": float(fit_stats["nonworse_fraction"]),
+        "fit_p75_worsening": float(fit_stats["p75_worsening"]),
+        "incremental_validation_safe": bool(incremental_validation_safe),
+        "overall_validation_safe": bool(overall_validation_safe),
+        "catastrophic_structure": bool(catastrophic_structure),
+        "incremental_structure": incremental_structure,
+        "incremental_validation_after": float(incremental_validation_stats["after"]),
+        "overall_validation_after": float(overall_validation_stats["after"]),
+    }
+
+
 @dataclass
 class JointMatchParams:
     wb_log_r: float
@@ -5556,6 +6666,7 @@ def fit_smooth_match(
     validation_rows: List[Dict[str, Any]],
     legacy_zone_rows: List[Dict[str, Any]],
     target_model: Dict[str, Any],
+    illumination_rows: Optional[List[Dict[str, Any]]] = None,
     correspondence_mode: str = "pooled-skin-manifold",
     minimum_gain: float = 0.1,
     full_rgb: Optional[np.ndarray] = None,
@@ -5563,7 +6674,7 @@ def fit_smooth_match(
     protection_bias: float = 0.0,
     neutral_protection: float = 0.0,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """v0.15 pipeline: pooled fit -> spatial validation -> Accuracy joint fit."""
+    """v0.17.2 pipeline: semantic linear-light illumination fit with safe candidates."""
     minimum_gain = float(np.clip(float(minimum_gain), 0.0, 2.0))
     lightness_balance = float(np.clip(float(lightness_balance), -100.0, 100.0))
     protection_bias = float(np.clip(float(protection_bias), -100.0, 100.0))
@@ -5592,11 +6703,39 @@ def fit_smooth_match(
         full_rgb,
         (target_model.get("face") or {}).get("bbox"),
     )
+    illumination_rows = illumination_rows or []
+    domain_diag = _domain_shift_diagnostics(
+        fit_rows, validation_rows, legacy_zone_rows, illumination_rows
+    )
+    architecture_candidates: List[Dict[str, Any]] = [{
+        "name": "identity",
+        "complexity": 0.0,
+        "wb_curves": None,
+        "neutral_lut": None,
+        "neutral_strength": 0.0,
+        "tone_curve": None,
+        "tone_curves": None,
+        "skin_lut": None,
+        "skin_model": None,
+        "skin_strength": 0.0,
+        "fit_rows": [dict(row) for row in fit_rows],
+        "validation_rows": [dict(row) for row in validation_rows],
+        "geometry": _identity_geometry_stats(),
+        "collateral": {
+            "count": 0.0, "affected_fraction": 0.0, "mean": 0.0,
+            "p95": 0.0, "p99": 0.0, "max": 0.0,
+        },
+        "tone_diag": {"used": False},
+        "joint": False,
+        "refined": False,
+    }]
 
     # --------------------------------------------------------
     # 1) White Balance: fit pooled target, validate spatial zones.
     # --------------------------------------------------------
-    wb_raw = _fit_relative_white_balance(fit_rows, baseline_protection_bias)
+    wb_raw = _fit_relative_white_balance(
+        fit_rows, baseline_protection_bias, illumination_rows
+    )
     wb_candidate_curves = _white_balance_curves(wb_raw)
     wb_candidate_fit = _rows_after_curve_set(fit_rows, wb_candidate_curves)
     wb_candidate_validation = _rows_after_curve_set(validation_rows, wb_candidate_curves)
@@ -5655,6 +6794,29 @@ def fit_smooth_match(
         wb_fit_stats = _stage_stats(fit_rows, wb_fit_rows)
         wb_validation_stats = _stage_stats(validation_rows, wb_validation_rows)
     after_neutral = float(_rows_delta_e_identity(wb_fit_rows))
+    if wb_curves:
+        architecture_candidates.append({
+            "name": "white_balance",
+            "complexity": 0.12,
+            "wb_curves": wb_curves,
+            "neutral_lut": neutral_lut,
+            "neutral_strength": float(neutral_strength),
+            "tone_curve": None,
+            "tone_curves": None,
+            "skin_lut": None,
+            "skin_model": None,
+            "skin_strength": 0.0,
+            "fit_rows": [dict(row) for row in wb_fit_rows],
+            "validation_rows": [dict(row) for row in wb_validation_rows],
+            "geometry": _identity_geometry_stats(),
+            "collateral": {
+                "count": 0.0, "affected_fraction": 0.0, "mean": 0.0,
+                "p95": 0.0, "p99": 0.0, "max": 0.0,
+            },
+            "tone_diag": {"used": False},
+            "joint": False,
+            "refined": False,
+        })
 
     # --------------------------------------------------------
     # 2) Tone: still conservative alone; joint Accuracy can revisit it.
@@ -5723,6 +6885,56 @@ def fit_smooth_match(
             )
     tone_stats = _stage_stats(wb_fit_rows, tone_fit_rows)
     after_tone = float(_rows_delta_e_identity(tone_fit_rows))
+    if tone_curves:
+        architecture_candidates.append({
+            "name": "global_tone",
+            "complexity": 0.24,
+            "wb_curves": wb_curves,
+            "neutral_lut": neutral_lut,
+            "neutral_strength": float(neutral_strength),
+            "tone_curve": tone_curve,
+            "tone_curves": tone_curves,
+            "skin_lut": None,
+            "skin_model": None,
+            "skin_strength": 0.0,
+            "fit_rows": [dict(row) for row in tone_fit_rows],
+            "validation_rows": [dict(row) for row in tone_validation_rows],
+            "geometry": _identity_geometry_stats(),
+            "collateral": {
+                "count": 0.0, "affected_fraction": 0.0, "mean": 0.0,
+                "p95": 0.0, "p99": 0.0, "max": 0.0,
+            },
+            "tone_diag": dict(tone_diag),
+            "joint": False,
+            "refined": False,
+        })
+
+    # Re-evaluate domain compatibility after the accepted global stages.
+    # Residual models should be judged on what WB/Tone failed to explain, not
+    # on the raw source/reference distance. This preserves strong but coherent
+    # global corrections while making nonlinear Skin models cautious only when
+    # the *remaining* mismatch is spatially/tonally inconsistent.
+    residual_legacy_rows = _rows_after_pipeline(
+        legacy_zone_rows,
+        wb_curves,
+        neutral_lut,
+        neutral_strength,
+        tone_curve if tone_curves else None,
+        None,
+    )
+    residual_illumination_rows = _rows_after_pipeline(
+        illumination_rows,
+        wb_curves,
+        neutral_lut,
+        neutral_strength,
+        tone_curve if tone_curves else None,
+        None,
+    )
+    residual_domain_diag = _domain_shift_diagnostics(
+        tone_fit_rows, tone_validation_rows, residual_legacy_rows,
+        residual_illumination_rows,
+    )
+    joint_residual_domain_diag = residual_domain_diag
 
     # --------------------------------------------------------
     # 3) Primary smooth Skin model, selected on fit + zone validation.
@@ -5768,6 +6980,55 @@ def fit_smooth_match(
     }
 
     if skin_model is not None:
+        simple_model = _simplify_skin_model(skin_model, bool(tone_curves))
+        simple_lut = _build_smooth_skin_lut(simple_model, 1.0, 33)
+        simple_strength, simple_diag = _choose_smooth_skin_strength_validated(
+            tone_fit_rows,
+            tone_validation_rows,
+            simple_lut,
+            minimum_gain,
+            collateral_prepared,
+            collateral_before_lab,
+            baseline_protection_bias,
+        )
+        if simple_strength > 0.0:
+            simple_compiled = _compose_skin_and_refinement_lut(
+                simple_lut, simple_strength
+            )
+            simple_fit_rows = _rows_after_lut(
+                tone_fit_rows, simple_compiled, 1.0
+            )
+            simple_validation_rows = _rows_after_lut(
+                tone_validation_rows, simple_compiled, 1.0
+            )
+            simple_geometry = _lut_geometry_stats(simple_compiled, 1.0)
+            simple_collateral = _lut_collateral_stats(
+                collateral_prepared,
+                simple_compiled,
+                1.0,
+                before_lab=collateral_before_lab,
+            )
+            architecture_candidates.append({
+                "name": "simple_residual",
+                "complexity": 0.52,
+                "domain": residual_domain_diag,
+                "wb_curves": wb_curves,
+                "neutral_lut": neutral_lut,
+                "neutral_strength": float(neutral_strength),
+                "tone_curve": tone_curve,
+                "tone_curves": tone_curves,
+                "skin_lut": simple_compiled,
+                "skin_model": simple_model,
+                "skin_strength": float(simple_strength),
+                "fit_rows": simple_fit_rows,
+                "validation_rows": simple_validation_rows,
+                "geometry": simple_geometry,
+                "collateral": simple_collateral,
+                "tone_diag": dict(tone_diag),
+                "joint": False,
+                "refined": False,
+            })
+
         base_lut = _build_smooth_skin_lut(skin_model, 1.0, 33)
         primary_skin_strength, skin_diag = _choose_smooth_skin_strength_validated(
             tone_fit_rows,
@@ -5793,6 +7054,26 @@ def fit_smooth_match(
                 1.0,
                 before_lab=collateral_before_lab,
             )
+            architecture_candidates.append({
+                "name": "smooth_residual",
+                "complexity": 0.84,
+                "domain": residual_domain_diag,
+                "wb_curves": wb_curves,
+                "neutral_lut": neutral_lut,
+                "neutral_strength": float(neutral_strength),
+                "tone_curve": tone_curve,
+                "tone_curves": tone_curves,
+                "skin_lut": primary_lut,
+                "skin_model": skin_model,
+                "skin_strength": float(primary_skin_strength),
+                "fit_rows": [dict(row) for row in primary_fit_rows],
+                "validation_rows": [dict(row) for row in primary_validation_rows],
+                "geometry": primary_geometry,
+                "collateral": primary_collateral,
+                "tone_diag": dict(tone_diag),
+                "joint": False,
+                "refined": False,
+            })
 
     # --------------------------------------------------------
     # 4) Accuracy-only joint WB/Tone/Skin optimization.
@@ -5878,6 +7159,28 @@ def fit_smooth_match(
                     collateral_before_lab = compiled["collateral_before_lab"]
                     joint_backtrack = float(compiled["skin_backtrack"])
                     primary_skin_strength = joint_backtrack
+                    joint_global_legacy_rows = _rows_after_pipeline(
+                        legacy_zone_rows,
+                        wb_curves,
+                        neutral_lut,
+                        neutral_strength,
+                        tone_curve,
+                        None,
+                    )
+                    joint_global_illumination_rows = _rows_after_pipeline(
+                        illumination_rows,
+                        wb_curves,
+                        neutral_lut,
+                        neutral_strength,
+                        tone_curve,
+                        None,
+                    )
+                    joint_residual_domain_diag = _domain_shift_diagnostics(
+                        tone_fit_rows,
+                        tone_validation_rows,
+                        joint_global_legacy_rows,
+                        joint_global_illumination_rows,
+                    )
                     wb_actual_fit_rows = (
                         _rows_after_curve_set(fit_rows, wb_curves)
                         if wb_curves else [dict(row) for row in fit_rows]
@@ -5954,6 +7257,28 @@ def fit_smooth_match(
                     })
         joint_diag["compiled"] = bool(joint_compiled)
         joint_diag["skin_backtrack"] = float(joint_backtrack)
+
+    if joint_compiled:
+        architecture_candidates.append({
+            "name": "joint_full" if primary_lut is not None else "joint_global",
+            "complexity": 0.96 if primary_lut is not None else 0.34,
+            "domain": joint_residual_domain_diag if primary_lut is not None else domain_diag,
+            "wb_curves": wb_curves,
+            "neutral_lut": neutral_lut,
+            "neutral_strength": float(neutral_strength),
+            "tone_curve": tone_curve,
+            "tone_curves": tone_curves,
+            "skin_lut": primary_lut,
+            "skin_model": skin_model if primary_lut is not None else None,
+            "skin_strength": float(primary_skin_strength if primary_lut is not None else 0.0),
+            "fit_rows": [dict(row) for row in primary_fit_rows],
+            "validation_rows": [dict(row) for row in primary_validation_rows],
+            "geometry": primary_geometry,
+            "collateral": primary_collateral,
+            "tone_diag": dict(tone_diag),
+            "joint": True,
+            "refined": False,
+        })
 
     # --------------------------------------------------------
     # 5) Controlled residual refinement. L* is Accuracy-only.
@@ -6071,8 +7396,270 @@ def fit_smooth_match(
                     refinement_validation_gain = baseline_validation_de - validation_de
                     refinement_l_stats = l_stats
 
+    if refinement_used:
+        architecture_candidates.append({
+            "name": "joint_refined" if joint_compiled else "refined_residual",
+            "complexity": 1.08 if joint_compiled else 0.98,
+            "domain": joint_residual_domain_diag if joint_compiled else residual_domain_diag,
+            "wb_curves": wb_curves,
+            "neutral_lut": neutral_lut,
+            "neutral_strength": float(neutral_strength),
+            "tone_curve": tone_curve,
+            "tone_curves": tone_curves,
+            "skin_lut": final_skin_lut,
+            "skin_model": skin_model,
+            "skin_strength": float(primary_skin_strength),
+            "fit_rows": [dict(row) for row in final_fit_rows],
+            "validation_rows": [dict(row) for row in final_validation_rows],
+            "geometry": final_geometry,
+            "collateral": final_collateral,
+            "tone_diag": dict(tone_diag),
+            "joint": bool(joint_compiled),
+            "refined": True,
+        })
+
     # --------------------------------------------------------
-    # 6) Final validation on the actually compiled 33^3 LUT, then export.
+    # 6) Architecture selector: reject unsafe stacks first, then score.
+    # --------------------------------------------------------
+    architecture_scores: List[Dict[str, Any]] = []
+    eligible_candidates: List[Dict[str, Any]] = []
+    for candidate in architecture_candidates:
+        export_safe, export_safety = _architecture_candidate_export_safety(
+            candidate,
+            fit_rows,
+            validation_rows,
+            protection_bias,
+            skin_minimum_gain,
+        )
+        candidate["export_safe"] = bool(export_safe)
+        candidate["export_safety"] = export_safety
+        scored = _architecture_candidate_score(
+            candidate,
+            validation_rows,
+            before_original,
+            domain_diag,
+            protection_bias,
+        )
+        scored["export_safe"] = bool(export_safe)
+        scored["export_safety_reason"] = str(export_safety.get("reason") or "")
+        architecture_scores.append(scored)
+        candidate["architecture_score"] = float(scored["score"])
+        candidate["structure_stats"] = scored["structure"]
+        if export_safe:
+            eligible_candidates.append(candidate)
+
+    # Identity is always present and safe, so this is defensive only.
+    if not eligible_candidates:
+        eligible_candidates = [architecture_candidates[0]]
+
+    best_score = min(
+        float(candidate.get("architecture_score", float("inf")))
+        for candidate in eligible_candidates
+    )
+    selector_safety = max(0.0, _normalized_percent_bias(protection_bias))
+    near_tolerance = float(
+        (0.05 + 0.012 * min(20.0, before_original))
+        * (1.0 - 0.82 * accuracy_mix)
+        * (1.0 + 0.55 * selector_safety)
+    )
+    near_best = [
+        candidate for candidate in eligible_candidates
+        if float(candidate.get("architecture_score", float("inf")))
+            <= best_score + near_tolerance
+    ]
+
+    # Simplicity is a tie-breaker, not a reason to discard a small but clearly
+    # measured safe correction.  In earlier versions Identity could win the
+    # broad near-best window even when a correction improved both the pooled fit
+    # and the independent spatial validation by a visible amount.  Keep the
+    # Identity preference only for genuinely negligible or weakly confirmed
+    # gains.  The absolute threshold intentionally does *not* grow with the
+    # source/reference distance.
+    identity_preference_suppressed = False
+    identity_preference_candidate = ""
+    identity_preference_gain = 0.0
+    identity_preference_validation_gain = 0.0
+    identity_preference_gain_threshold = float(
+        0.08 * (1.0 - 0.50 * accuracy_mix) * (1.0 + 0.50 * selector_safety)
+    )
+
+    identity_candidate = next(
+        (candidate for candidate in near_best
+         if str(candidate.get("name") or "") == "identity"),
+        None,
+    )
+    if identity_candidate is not None:
+        confirmed_nonidentity: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+        for candidate in near_best:
+            if candidate is identity_candidate:
+                continue
+            evidence = _identity_preference_evidence(
+                identity_candidate, candidate, protection_bias
+            )
+            if evidence["confirmed"]:
+                confirmed_nonidentity.append((candidate, evidence))
+
+        if confirmed_nonidentity:
+            # Do not let zero complexity alone pull the selector back to
+            # Identity. The normal complexity/score tie-break still applies
+            # among the corrected candidates.
+            near_best = [
+                candidate for candidate in near_best
+                if candidate is not identity_candidate
+            ]
+            evidence_candidate, evidence = min(
+                confirmed_nonidentity,
+                key=lambda item: (
+                    float(item[0].get("architecture_score", float("inf"))),
+                    float(item[0].get("complexity", 0.0)),
+                ),
+            )
+            identity_preference_suppressed = True
+            identity_preference_candidate = str(
+                evidence_candidate.get("name") or "candidate"
+            )
+            identity_preference_gain = float(evidence["gain"])
+            identity_preference_validation_gain = float(
+                evidence["validation_gain"]
+            )
+            identity_preference_gain_threshold = float(
+                evidence["gain_threshold"]
+            )
+
+    selected_candidate = min(
+        near_best or eligible_candidates,
+        key=lambda candidate: (
+            float(candidate.get("complexity", 0.0)),
+            float(candidate.get("architecture_score", float("inf"))),
+        ),
+    )
+    architecture_selected = str(selected_candidate.get("name") or "identity")
+
+    wb_curves = selected_candidate.get("wb_curves")
+    wb_used = bool(wb_curves)
+    neutral_lut = selected_candidate.get("neutral_lut")
+    neutral_strength = float(selected_candidate.get("neutral_strength", 0.0) or 0.0)
+    tone_curve = selected_candidate.get("tone_curve")
+    tone_curves = selected_candidate.get("tone_curves")
+    final_skin_lut = selected_candidate.get("skin_lut")
+    skin_model = selected_candidate.get("skin_model")
+    primary_skin_strength = float(selected_candidate.get("skin_strength", 0.0) or 0.0)
+    final_fit_rows = [dict(row) for row in selected_candidate["fit_rows"]]
+    final_validation_rows = [dict(row) for row in selected_candidate["validation_rows"]]
+    final_geometry = selected_candidate.get("geometry") or _identity_geometry_stats()
+    final_collateral = selected_candidate.get("collateral") or {
+        "count": 0.0, "affected_fraction": 0.0, "mean": 0.0,
+        "p95": 0.0, "p99": 0.0, "max": 0.0,
+    }
+    tone_diag = dict(selected_candidate.get("tone_diag") or {"used": False})
+    joint_compiled = bool(selected_candidate.get("joint"))
+    refinement_selected = bool(selected_candidate.get("refined"))
+    if not refinement_selected:
+        refinement_used = False
+        refinement_strength = 0.0
+        refinement_gain = 0.0
+        refinement_validation_gain = 0.0
+        refinement_l_stats = {
+            "p95_abs_delta_l": 0.0,
+            "max_abs_delta_l": 0.0,
+            "p99_lightness_curvature": 0.0,
+        }
+
+    # Rebuild stage diagnostics from the actually selected layer stack.
+    selected_wb_fit = (
+        _rows_after_curve_set(fit_rows, wb_curves)
+        if wb_curves else [dict(row) for row in fit_rows]
+    )
+    selected_wb_validation = (
+        _rows_after_curve_set(validation_rows, wb_curves)
+        if wb_curves else [dict(row) for row in validation_rows]
+    )
+    after_wb = float(_rows_delta_e_identity(selected_wb_fit))
+    wb_validation_stats = _stage_stats(validation_rows, selected_wb_validation)
+
+    selected_neutral_fit = [dict(row) for row in selected_wb_fit]
+    selected_neutral_validation = [dict(row) for row in selected_wb_validation]
+    if neutral_lut is not None and neutral_strength > 0.0:
+        selected_neutral_fit = _rows_after_lut(
+            selected_neutral_fit, neutral_lut, neutral_strength
+        )
+        selected_neutral_validation = _rows_after_lut(
+            selected_neutral_validation, neutral_lut, neutral_strength
+        )
+    after_neutral = float(_rows_delta_e_identity(selected_neutral_fit))
+
+    tone_fit_rows = [dict(row) for row in selected_neutral_fit]
+    tone_validation_rows = [dict(row) for row in selected_neutral_validation]
+    if tone_curve:
+        tone_fit_rows = _rows_after_tone_curve(tone_fit_rows, tone_curve)
+        tone_validation_rows = _rows_after_tone_curve(
+            tone_validation_rows, tone_curve
+        )
+        actual_light = _lightness_stage_stats(
+            selected_neutral_fit,
+            tone_fit_rows,
+            lightness_balance,
+        )
+        tone_diag.update({
+            "used": True,
+            "lightness_before": float(actual_light["before"]),
+            "lightness_after": float(actual_light["after"]),
+            "lightness_gain": float(actual_light["gain"]),
+            "lightness_nonworse_fraction": float(actual_light["nonworse_fraction"]),
+        })
+    else:
+        tone_diag = {
+            "used": False,
+            "lightness_before": 0.0,
+            "lightness_after": 0.0,
+            "lightness_gain": 0.0,
+            "strength": 0.0,
+            "shadow_offset": 0.0,
+            "mid_offset": 0.0,
+            "high_offset": 0.0,
+        }
+    tone_stats = _stage_stats(selected_neutral_fit, tone_fit_rows)
+    after_tone = float(_rows_delta_e_identity(tone_fit_rows))
+    selected_global_legacy_rows = _rows_after_pipeline(
+        legacy_zone_rows,
+        wb_curves,
+        neutral_lut,
+        neutral_strength,
+        tone_curve,
+        None,
+    )
+    selected_global_illumination_rows = _rows_after_pipeline(
+        illumination_rows,
+        wb_curves,
+        neutral_lut,
+        neutral_strength,
+        tone_curve,
+        None,
+    )
+    selected_residual_domain_diag = _domain_shift_diagnostics(
+        tone_fit_rows, tone_validation_rows, selected_global_legacy_rows,
+        selected_global_illumination_rows,
+    )
+    selected_final_de = float(_rows_delta_e_identity(final_fit_rows))
+    skin_diag = {
+        "baseline": after_tone,
+        "validation_baseline": _rows_delta_e_identity(tone_validation_rows),
+        "full_after": selected_final_de,
+        "full_gain": after_tone - selected_final_de,
+        "validation_after": _rows_delta_e_identity(final_validation_rows),
+        "validation_gain": (
+            _rows_delta_e_identity(tone_validation_rows)
+            - _rows_delta_e_identity(final_validation_rows)
+        ),
+        "nonworse_fraction": _stage_stats(tone_fit_rows, final_fit_rows)[
+            "nonworse_fraction"
+        ] if final_skin_lut is not None else 1.0,
+    }
+    joint_diag["selected"] = bool(joint_compiled)
+    joint_diag["architecture_selected"] = architecture_selected
+
+    # --------------------------------------------------------
+    # 7) Final validation on the actually selected compiled LUT, then export.
     # --------------------------------------------------------
     neutral_lut_info = None
     if neutral_lut is not None and neutral_strength > 0.0:
@@ -6089,49 +7676,21 @@ def fit_smooth_match(
 
     skin_lut_info = None
     if final_skin_lut is not None:
-        final_fit_stats = _stage_stats(tone_fit_rows, final_fit_rows)
-        final_validation_safe, _final_validation_stats = _validation_stage_is_safe(
-            validation_rows, final_validation_rows, protection_bias, "skin"
-        )
-        final_safe = bool(
-            final_fit_stats["gain"] + 1e-9 >= skin_minimum_gain
-            and final_fit_stats["nonworse_fraction"] >= protection["final_nonworse"]
-            and final_fit_stats["p75_worsening"] <= protection["final_p75"]
-            and final_validation_safe
-            and not _collateral_is_catastrophic(
-                final_collateral, False, protection_bias
-            )
-            and _lut_geometry_is_safe(final_geometry, protection_bias)
-        )
-        if final_safe:
-            skin_path = _write_cube(final_skin_lut, 1.0)
-            skin_profile = _write_device_link_profile(final_skin_lut, 1.0)
-            skin_lut_info = {
-                "path": str(skin_path),
-                "profile_path": str(skin_profile),
-                "profile_grid": int(final_skin_lut["size"]),
-                "strength": 1.0,
-                "delta_e_before": round(float(after_tone), 3),
-                "delta_e_after": round(float(_rows_delta_e_identity(final_fit_rows)), 3),
-            }
-        else:
-            final_skin_lut = None
-            final_fit_rows = [dict(row) for row in tone_fit_rows]
-            final_validation_rows = [dict(row) for row in tone_validation_rows]
-            final_geometry = _identity_geometry_stats()
-            final_collateral = {
-                "count": 0.0, "affected_fraction": 0.0, "mean": 0.0,
-                "p95": 0.0, "p99": 0.0, "max": 0.0,
-            }
-            refinement_used = False
-            refinement_strength = 0.0
-            refinement_gain = 0.0
-            refinement_validation_gain = 0.0
-            refinement_l_stats = {
-                "p95_abs_delta_l": 0.0,
-                "max_abs_delta_l": 0.0,
-                "p99_lightness_curvature": 0.0,
-            }
+        # Safety was evaluated on this exact compiled stack before selection.
+        # Do not strip a joint Skin LUT after the fact: WB/Tone may have been
+        # co-optimized with it. An unsafe candidate is excluded as a whole.
+        if not bool(selected_candidate.get("export_safe", False)):
+            raise RuntimeError("Selected architecture failed its pre-export safety gate.")
+        skin_path = _write_cube(final_skin_lut, 1.0)
+        skin_profile = _write_device_link_profile(final_skin_lut, 1.0)
+        skin_lut_info = {
+            "path": str(skin_path),
+            "profile_path": str(skin_profile),
+            "profile_grid": int(final_skin_lut["size"]),
+            "strength": 1.0,
+            "delta_e_before": round(float(after_tone), 3),
+            "delta_e_after": round(float(_rows_delta_e_identity(final_fit_rows)), 3),
+        }
 
     final_de = float(_rows_delta_e_identity(final_fit_rows))
     validation_after = float(_rows_delta_e_identity(final_validation_rows))
@@ -6162,6 +7721,76 @@ def fit_smooth_match(
         "worst_zone_delta_e_after": round(float(worst_zone_de), 3),
         "worst_zone_name": worst_zone_name,
         "correspondence_mode": str(correspondence_mode),
+        "domain_compatibility": round(float(domain_diag.get("compatibility", 1.0)), 4),
+        "domain_shift_level": str(domain_diag.get("level") or "low"),
+        "illumination_probe_mode": str(domain_diag.get("illumination_probe_mode") or "none"),
+        "residual_domain_compatibility": round(float(
+            selected_residual_domain_diag.get("compatibility", 1.0)
+        ), 4),
+        "residual_domain_shift_level": str(
+            selected_residual_domain_diag.get("level") or "low"
+        ),
+        "illumination_coherence": round(float(domain_diag.get("wb_coherence", 1.0)), 4),
+        "illumination_log_chroma_dispersion": round(float(domain_diag.get("wb_log_chroma_dispersion", 0.0)), 5),
+        "illumination_inlier_fraction": round(float(domain_diag.get("wb_inlier_fraction", 1.0)), 4),
+        "semantic_illumination_correspondences": int(len(illumination_rows)),
+        "linear_illumination_confidence": round(float(
+            (wb_raw.get("linear_illumination") or {}).get("confidence", 0.0)
+        ), 4),
+        "linear_illumination_coherence": round(float(
+            (wb_raw.get("linear_illumination") or {}).get("coherence", 0.0)
+        ), 4),
+        "linear_illumination_chroma_coherence": round(float(
+            (wb_raw.get("linear_illumination") or {}).get("chroma_coherence", 0.0)
+        ), 4),
+        "linear_illumination_exposure_coherence": round(float(
+            (wb_raw.get("linear_illumination") or {}).get("exposure_coherence", 0.0)
+        ), 4),
+        "linear_illumination_exposure_ev": round(float(
+            (wb_raw.get("linear_illumination") or {}).get("exposure_ev", 0.0)
+        ), 4),
+        "linear_illumination_semantic_mix": round(float(
+            wb_raw.get("semantic_mix", 0.0) or 0.0
+        ), 4),
+        "linear_illumination_semantic_selected": bool(
+            wb_raw.get("semantic_selected", False)
+        ),
+        "linear_illumination_measured_core_fraction": round(float(
+            sum(1 for row in illumination_rows
+                if row.get("illumination_source") == "measured-core")
+            / max(1, len(illumination_rows))
+        ), 4),
+        "spatial_structure_match": round(float(domain_diag.get("spatial_structure_match", 1.0)), 4),
+        "spatial_structure_mismatch": round(float(domain_diag.get("spatial_structure_mismatch", 0.0)), 4),
+        "quantile_correspondence_smoothness": round(float(domain_diag.get("quantile_smoothness", 1.0)), 4),
+        "quantile_correspondence_irregularity": round(float(domain_diag.get("quantile_irregularity", 0.0)), 4),
+        "architecture_selected": architecture_selected,
+        "identity_near_best_tolerance": round(float(near_tolerance), 4),
+        "identity_gain_threshold": round(float(identity_preference_gain_threshold), 4),
+        "identity_preference_suppressed": bool(identity_preference_suppressed),
+        "identity_preference_candidate": identity_preference_candidate,
+        "identity_preference_gain": round(float(identity_preference_gain), 4),
+        "identity_preference_validation_gain": round(
+            float(identity_preference_validation_gain), 4
+        ),
+        "architecture_candidates": [
+            {
+                "name": str(item.get("name") or "candidate"),
+                "score": round(float(item.get("score", 0.0)), 4),
+                "fit_delta_e": round(float(item.get("fit_delta_e", 0.0)), 4),
+                "validation_delta_e": round(float(item.get("validation_delta_e", 0.0)), 4),
+                "perceptual_delta_e": round(float(item.get("perceptual_delta_e", 0.0)), 4),
+                "domain_compatibility": round(float(item.get("domain_compatibility", 1.0)), 4),
+                "domain_penalty": round(float(item.get("domain_penalty", 0.0)), 4),
+                "structure_penalty": round(float(item.get("structure_penalty", 0.0)), 4),
+                "collateral_penalty": round(float(item.get("collateral_penalty", 0.0)), 4),
+                "geometry_penalty": round(float(item.get("geometry_penalty", 0.0)), 4),
+                "export_safe": bool(item.get("export_safe", False)),
+                "export_safety_reason": str(item.get("export_safety_reason") or ""),
+                "complexity": round(float(item.get("complexity", 0.0)), 3),
+            }
+            for item in architecture_scores
+        ],
         "minimum_gain": round(minimum_gain, 3),
         "skin_minimum_gain": round(skin_minimum_gain, 3),
         "lightness_balance": round(lightness_balance, 1),
@@ -6182,6 +7811,7 @@ def fit_smooth_match(
         "protection_max_skin_strength": round(float(protection["max_skin_strength"]), 3),
         "protection_max_refinement_strength": round(float(protection["max_refinement_strength"]), 3),
         "wb_used": bool(wb_curves),
+        "wb_source": str(wb_raw.get("source") or "reference-relative-pooled"),
         "wb_gain": round(max(0.0, before_original - after_wb), 3),
         "wb_validation_after": round(float(wb_validation_stats.get("after", validation_before)), 3),
         "tone_used": bool(tone_curves),
@@ -6232,7 +7862,7 @@ def fit_smooth_match(
         "skin_lightness_orthogonalized": bool(
             skin_model.get("orthogonalized_lightness", False) if skin_model is not None else False
         ),
-        "strategy": "pooled skin manifold + validated joint LCh",
+        "strategy": "semantic linear-light illumination + global WB/Tone + domain-aware residual candidates",
     }
 
     return {
@@ -6682,6 +8312,37 @@ def _aggregate_reference_anchor_items(
     }
 
 
+def _aggregate_illumination_items(
+    items: Sequence[Tuple[Dict[str, Any], float]],
+) -> Optional[Dict[str, Any]]:
+    if not items:
+        return None
+    pseudo: List[Tuple[Dict[str, Any], float]] = []
+    for summary, weight in items:
+        try:
+            anchor = dict(summary)
+            anchor["q"] = 0.50
+            anchor.setdefault("spread", 2.0)
+            anchor.setdefault("count", 0)
+            pseudo.append((anchor, float(weight)))
+        except Exception:
+            continue
+    if not pseudo:
+        return None
+    merged = _aggregate_reference_anchor_items(pseudo)
+    return {
+        "r": float(merged["r"]),
+        "g": float(merged["g"]),
+        "b": float(merged["b"]),
+        "y": float(merged["y"]),
+        "count": int(merged.get("count", 0) or 0),
+        "spread": float(merged.get("spread", 0.0) or 0.0),
+        "mean_lab": list(merged.get("mean_lab") or []),
+        "reference_dispersion": float(merged.get("reference_dispersion", 0.0) or 0.0),
+        "samples": int(merged.get("samples", 1) or 1),
+    }
+
+
 def aggregate_reference_models(
     models: Sequence[Dict[str, Any]],
 ) -> Dict[str, Any]:
@@ -6733,13 +8394,35 @@ def aggregate_reference_models(
                 if zone.get("pixels") is not None:
                     pixel_values.append(float(zone.get("pixels", 0)))
                     pixel_weights.append(float(_reference_model_weight(model)))
-            zones[zone_name] = {
+            zone_entry: Dict[str, Any] = {
                 "anchors": anchors,
                 "pixels": int(round(np.average(
                     pixel_values,
                     weights=pixel_weights,
                 ))) if pixel_values else 0,
             }
+            illumination_items: List[Tuple[Dict[str, Any], float]] = []
+            for model in valid:
+                if not bool((model.get("face") or {}).get("normalized")):
+                    continue
+                zone = (model.get("zones") or {}).get(zone_name) or {}
+                illumination = zone.get("illumination")
+                if not isinstance(illumination, dict):
+                    # Old normalized presets have no dedicated diffuse-core
+                    # measurement. Derive their semantic probe before
+                    # aggregation so weak/non-normalized models can never
+                    # contaminate this reference-side illuminant summary.
+                    illumination = _zone_illumination_anchor(zone)
+                if isinstance(illumination, dict):
+                    illumination_items.append((
+                        illumination,
+                        float(_reference_model_weight(model))
+                        * _reference_model_quality_weight(model),
+                    ))
+            merged_illumination = _aggregate_illumination_items(illumination_items)
+            if merged_illumination is not None:
+                zone_entry["illumination"] = merged_illumination
+            zones[zone_name] = zone_entry
 
     pooled_items: Dict[float, List[Tuple[Dict[str, Any], float]]] = {}
     for model in valid:
@@ -6878,10 +8561,27 @@ def merge_reference_models(
         else:
             pixels = int(new_pixels or 0)
 
-        zones[name] = {
+        zone_entry: Dict[str, Any] = {
             "anchors": anchors,
             "pixels": pixels,
         }
+        illumination_items: List[Tuple[Dict[str, Any], float]] = []
+        old_illumination = old_zone.get("illumination")
+        new_illumination = new_zone.get("illumination")
+        if bool((old.get("face") or {}).get("normalized")):
+            if not isinstance(old_illumination, dict):
+                old_illumination = _zone_illumination_anchor(old_zone)
+            if isinstance(old_illumination, dict):
+                illumination_items.append((old_illumination, float(old_count)))
+        if bool((new.get("face") or {}).get("normalized")):
+            if not isinstance(new_illumination, dict):
+                new_illumination = _zone_illumination_anchor(new_zone)
+            if isinstance(new_illumination, dict):
+                illumination_items.append((new_illumination, 1.0))
+        merged_illumination = _aggregate_illumination_items(illumination_items)
+        if merged_illumination is not None:
+            zone_entry["illumination"] = merged_illumination
+        zones[name] = zone_entry
 
     old_pooled = old.get("pooled") or {}
     new_pooled = new.get("pooled") or {}
@@ -7319,6 +9019,7 @@ def command_match(message: Dict[str, Any]) -> Dict[str, Any]:
         datasets["validation_rows"],
         datasets["legacy_zone_rows"],
         target_model,
+        illumination_rows=datasets.get("illumination_rows") or [],
         correspondence_mode=str(datasets.get("mode") or "legacy-zone-fallback"),
         minimum_gain=minimum_gain,
         full_rgb=full_rgb,
