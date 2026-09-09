@@ -9,10 +9,9 @@
         /db558f66-6e38-41e7-a274-70537f4632af [(Face Color Match) <<
             /selectedPresetId [(preset id) /string]
             /strength [(strength) /integer]
-            /lightnessBalance [(lightness balance) /integer]
+            /toneTransfer [(tone transfer) /integer]
             /protectionBias [(accuracy safety balance) /integer]
             /neutralProtection [(neutral protection) /integer]
-            /protectNeutrals [(legacy protect neutral colors) /boolean]
             /faceSelectionMode [(face selection mode) /string]
             /layerName [(layer name) /string]
             /skipNoFace [(skip if no face) /boolean]
@@ -37,7 +36,7 @@ function faceColorMatchApplyHistory() {
 (function () {
     var APP = {
             name: "Face Color Match",
-            version: "0.17.2",
+            version: "0.22.9",
             apiFile: "face-color-api",
             apiHost: "127.0.0.1",
             apiPortSend: 42971,
@@ -251,10 +250,10 @@ function faceColorMatchApplyHistory() {
             tStrength = strengthGroup.add("statictext", undefined, str.strength),
             slStrength = strengthGroup.add("slider", undefined, cfg.data.strength, 0, 100),
             tStrengthValue = strengthGroup.add("statictext", undefined, String(Math.round(cfg.data.strength)) + "%"),
-            toneGroup = w.add("group{orientation:'row',alignChildren:['left','center'],spacing:5}"),
-            tTone = toneGroup.add("statictext", undefined, str.lightnessBalance),
-            slTone = toneGroup.add("slider", undefined, cfg.data.lightnessBalance, -100, 100),
-            tToneValue = toneGroup.add("statictext", undefined, ""),
+            toneTransferGroup = w.add("group{orientation:'row',alignChildren:['left','center'],spacing:5}"),
+            tToneTransfer = toneTransferGroup.add("statictext", undefined, str.toneTransfer),
+            slToneTransfer = toneTransferGroup.add("slider", undefined, cfg.data.toneTransfer, 0, 100),
+            tToneTransferValue = toneTransferGroup.add("statictext", undefined, String(Math.round(cfg.data.toneTransfer)) + "%"),
             protectionGroup = w.add("group{orientation:'row',alignChildren:['left','center'],spacing:5}"),
             tProtection = protectionGroup.add("statictext", undefined, str.protectionBias),
             slProtection = protectionGroup.add("slider", undefined, cfg.data.protectionBias, -100, 100),
@@ -266,7 +265,7 @@ function faceColorMatchApplyHistory() {
             gOk = w.add("group{orientation:'row',alignChildren:['center','center'],spacing:10,margins:[0,6,0,0]}"),
             bOk = gOk.add("button", undefined, str.apply, { name: "ok" }),
             bCancel = gOk.add("button", undefined, str.cancel, { name: "cancel" }),
-            toneStepper = ui.createSliderStepper(slTone, 1, 0),
+            toneTransferStepper = ui.createSliderStepper(slToneTransfer, 1, 0),
             protectionStepper = ui.createSliderStepper(slProtection, 1, 0),
             neutralStepper = ui.createSliderStepper(slNeutral, 1, 0);
 
@@ -277,17 +276,17 @@ function faceColorMatchApplyHistory() {
         ui.setFixedWidth(tPreset, ui.labelWidth);
         ui.setFixedWidth(tFaceMode, ui.labelWidth);
         ui.setFixedWidth(tStrength, ui.labelWidth);
-        ui.setFixedWidth(tTone, ui.labelWidth);
+        ui.setFixedWidth(tToneTransfer, ui.labelWidth);
         ui.setFixedWidth(tProtection, ui.labelWidth);
         ui.setFixedWidth(tNeutral, ui.labelWidth);
         ui.setFixedWidth(ddPreset, 160);
         ui.setFixedWidth(ddFaceMode, 210);
         ui.setFixedWidth(slStrength, ui.sliderWidth);
-        ui.setFixedWidth(slTone, ui.sliderWidth);
+        ui.setFixedWidth(slToneTransfer, ui.sliderWidth);
         ui.setFixedWidth(slProtection, ui.sliderWidth);
         ui.setFixedWidth(slNeutral, ui.sliderWidth);
         ui.setFixedWidth(tStrengthValue, ui.sliderValueWidth);
-        ui.setFixedWidth(tToneValue, ui.sliderValueWidth);
+        ui.setFixedWidth(tToneTransferValue, ui.sliderValueWidth);
         ui.setFixedWidth(tProtectionValue, ui.sliderValueWidth);
         ui.setFixedWidth(tNeutralValue, ui.sliderValueWidth);
         ui.setFixedWidth(bAdd, ui.presetButtonWidth);
@@ -299,7 +298,7 @@ function faceColorMatchApplyHistory() {
         bDelete.helpTip = str.deletePresetHelp;
         tFaceMode.helpTip = ddFaceMode.helpTip = str.faceSelectionModeHelp;
         tStrength.helpTip = slStrength.helpTip = tStrengthValue.helpTip = str.strengthHelp;
-        tTone.helpTip = slTone.helpTip = tToneValue.helpTip = str.lightnessBalanceHelp;
+        tToneTransfer.helpTip = slToneTransfer.helpTip = tToneTransferValue.helpTip = str.toneTransferHelp;
         tProtection.helpTip = slProtection.helpTip = tProtectionValue.helpTip = str.protectionBiasHelp;
         tNeutral.helpTip = slNeutral.helpTip = tNeutralValue.helpTip = str.neutralProtectionHelp;
 
@@ -341,24 +340,16 @@ function faceColorMatchApplyHistory() {
                 ? "central_average"
                 : "main";
         }
-        function syncToneText(finalize) {
-            var pointerActive = toneStepper.pointerActive,
-                value = finalize ? toneStepper.finish() : toneStepper.sync(false);
-            if (pointerActive && value >= -8 && value <= 8) {
-                value = 0;
-                toneStepper.reset(0);
-            }
-            if (finalize) cfg.data.lightnessBalance = Math.round(value);
-            tToneValue.text = ui.centeredSliderText(value);
+        function syncToneTransferText(finalize) {
+            var value = finalize ? toneTransferStepper.finish() : toneTransferStepper.sync(false);
+            value = Math.max(0, Math.min(100, Math.round(value)));
+            if (finalize) cfg.data.toneTransfer = value;
+            tToneTransferValue.text = String(value) + "%";
         }
         function syncProtectionText(finalize) {
-            var pointerActive = protectionStepper.pointerActive,
-                value = finalize ? protectionStepper.finish() : protectionStepper.sync(false);
-            if (pointerActive && value >= -8 && value <= 8) {
-                value = 0;
-                protectionStepper.reset(0);
-            }
-            if (finalize) cfg.data.protectionBias = Math.round(value);
+            var value = finalize ? protectionStepper.finish() : protectionStepper.sync(false);
+            value = Math.max(-100, Math.min(100, Math.round(value)));
+            if (finalize) cfg.data.protectionBias = value;
             tProtectionValue.text = ui.centeredSliderText(value);
         }
         function syncNeutralText(finalize) {
@@ -369,10 +360,10 @@ function faceColorMatchApplyHistory() {
         }
         repopulate(cfg.data.selectedPresetId);
         repopulateFaceMode();
-        toneStepper.reset(Number(cfg.data.lightnessBalance) || 0);
+        toneTransferStepper.reset(Number(cfg.data.toneTransfer) || 0);
         protectionStepper.reset(Number(cfg.data.protectionBias) || 0);
         neutralStepper.reset(Number(cfg.data.neutralProtection) || 0);
-        syncToneText(false);
+        syncToneTransferText(false);
         syncProtectionText(false);
         syncNeutralText(false);
 
@@ -385,8 +376,8 @@ function faceColorMatchApplyHistory() {
         };
         slStrength.onChanging = function () { tStrengthValue.text = String(Math.round(slStrength.value)) + "%"; };
         slStrength.onChange = function () { cfg.data.strength = Math.round(slStrength.value); tStrengthValue.text = String(cfg.data.strength) + "%"; };
-        slTone.onChanging = function () { syncToneText(false); };
-        slTone.onChange = function () { syncToneText(true); };
+        slToneTransfer.onChanging = function () { syncToneTransferText(false); };
+        slToneTransfer.onChange = function () { syncToneTransferText(true); };
         slProtection.onChanging = function () { syncProtectionText(false); };
         slProtection.onChange = function () { syncProtectionText(true); };
         slNeutral.onChanging = function () { syncNeutralText(false); };
@@ -469,7 +460,7 @@ function faceColorMatchApplyHistory() {
 
         bSettings.onClick = function () {
             cfg.data.strength = Math.round(slStrength.value);
-            syncToneText(true);
+            syncToneTransferText(true);
             syncProtectionText(true);
             syncNeutralText(true);
             var oldFolder = cfg.data.presetFolder;
@@ -477,10 +468,10 @@ function faceColorMatchApplyHistory() {
                 if (oldFolder != cfg.data.presetFolder) refreshPresets(cfg.data.selectedPresetId);
                 slStrength.value = cfg.data.strength;
                 tStrengthValue.text = String(Math.round(cfg.data.strength)) + "%";
-                toneStepper.reset(Number(cfg.data.lightnessBalance) || 0);
+                toneTransferStepper.reset(Number(cfg.data.toneTransfer) || 0);
                 protectionStepper.reset(Number(cfg.data.protectionBias) || 0);
                 neutralStepper.reset(Number(cfg.data.neutralProtection) || 0);
-                syncToneText(false);
+                syncToneTransferText(false);
                 syncProtectionText(false);
                 syncNeutralText(false);
             }
@@ -492,7 +483,7 @@ function faceColorMatchApplyHistory() {
             cfg.data.selectedPresetId = String(item.id || "");
             cfg.data.strength = Math.round(slStrength.value);
             cfg.data.faceSelectionMode = selectedFaceMode();
-            syncToneText(true);
+            syncToneTransferText(true);
             syncProtectionText(true);
             syncNeutralText(true);
             w.close(1);
@@ -782,14 +773,39 @@ function faceColorMatchApplyHistory() {
         } catch (_) { }
     }
 
+    function architectureShortLabel(result) {
+        var diagnostics = result && result.diagnostics ? result.diagnostics : null,
+            architecture = diagnostics ? String(diagnostics.architecture_selected || "") : "",
+            wbSource = diagnostics ? String(diagnostics.wb_source || "") : "",
+            code = "", wbCode = "";
+        switch (architecture) {
+        case "white_balance": code = "WB"; break;
+        case "simple_residual": code = "R1"; break;
+        case "smooth_residual": code = "R2"; break;
+        case "semantic_residual": code = "SEM"; break;
+        case "refined_residual": code = "REF"; break;
+        case "identity": code = "I"; break;
+        default: if (architecture) code = architecture.toUpperCase(); break;
+        }
+        if (result && result.wb_curves) {
+            if (wbSource.indexOf("semantic-linear") >= 0) wbCode = "S";
+            else if (wbSource.indexOf("pooled") >= 0) wbCode = "P";
+        }
+        if (!code) return "";
+        if (result && result.tone_curves) code += "+T";
+        return "[" + code + (wbCode ? "/" + wbCode : "") + "]";
+    }
+
     function layerTitle(result) {
         var presetName = result && result.preset ? String(result.preset.name || "") : "",
             diagnostics = result && result.diagnostics ? result.diagnostics : null,
+            algorithmLabel = architectureShortLabel(result),
             prefix = "";
         if (diagnostics && diagnostics.delta_e_before !== undefined && diagnostics.delta_e_after !== undefined) {
             prefix = "ΔE " + oneDecimal(diagnostics.delta_e_before) + "→" + oneDecimal(diagnostics.delta_e_after) + " — ";
         }
-        return prefix + cfg.data.layerName + (presetName ? " — " + presetName : "");
+        return prefix + cfg.data.layerName + (algorithmLabel ? " " + algorithmLabel : "") +
+            (presetName ? " — " + presetName : "");
     }
 
     function oneDecimal(value) {
@@ -811,8 +827,12 @@ function faceColorMatchApplyHistory() {
             deBefore = null,
             deAfter = null;
         if (diag) {
-            if (diag.delta_e_after_neutral !== undefined)
+            if (diag.delta_e_before_tone !== undefined)
+                deBefore = diag.delta_e_before_tone;
+            else if (diag.delta_e_after_neutral !== undefined)
                 deBefore = diag.delta_e_after_neutral;
+            else if (diag.delta_e_after_skin !== undefined)
+                deBefore = diag.delta_e_after_skin;
             else if (diag.delta_e_after_wb !== undefined)
                 deBefore = diag.delta_e_after_wb;
             else if (diag.delta_e_before !== undefined)
@@ -964,7 +984,19 @@ function faceColorMatchApplyHistory() {
                     result.wb_curves,
                     false,
                     whiteBalanceLayerName(result),
-                    100,
+                    result.wb_opacity !== undefined ? Number(result.wb_opacity) : 100,
+                    group,
+                    "color"
+                );
+                created++;
+            }
+
+            if (skinLut && skinLut.path) {
+                createColorLookupLayer(
+                    String(skinLut.path),
+                    String(skinLut.profile_path || ""),
+                    skinMatchLayerName(skinLut),
+                    skinLut.opacity !== undefined ? Number(skinLut.opacity) : 100,
                     group
                 );
                 created++;
@@ -986,19 +1018,9 @@ function faceColorMatchApplyHistory() {
                     result.tone_curves,
                     true,
                     toneLayerName(result),
-                    100,
-                    group
-                );
-                created++;
-            }
-
-            if (skinLut && skinLut.path) {
-                createColorLookupLayer(
-                    String(skinLut.path),
-                    String(skinLut.profile_path || ""),
-                    skinMatchLayerName(skinLut),
-                    100,
-                    group
+                    result.tone_opacity !== undefined ? Number(result.tone_opacity) : 100,
+                    group,
+                    "luminosity"
                 );
                 created++;
             }
@@ -1050,12 +1072,42 @@ function faceColorMatchApplyHistory() {
         try { channel.remove(); } catch (_) { }
     }
 
-    function createCurvesLayer(curves, useMaster, name, opacity, parentGroup) {
+    function setActiveLayerBlendMode(modeName) {
+        var mode = String(modeName || "").toLowerCase(),
+            desc, ref, to, checkRef, checkDesc, actual;
+        if (mode != "color" && mode != "luminosity")
+            throw new Error("Face Color Match: unsupported blend mode: " + modeName);
+
+        // Use ActionManager rather than the ExtendScript BlendMode enum.
+        // In ExtendScript the DOM constant for Color is COLORBLEND, not COLOR;
+        // using the wrong enum used to fail silently and leave colour layers Normal.
+        desc = new ActionDescriptor();
+        ref = new ActionReference();
+        ref.putEnumerated(s2t("layer"), s2t("ordinal"), s2t("targetEnum"));
+        desc.putReference(s2t("null"), ref);
+        to = new ActionDescriptor();
+        to.putEnumerated(s2t("mode"), s2t("blendMode"), s2t(mode));
+        desc.putObject(s2t("to"), s2t("layer"), to);
+        executeAction(s2t("set"), desc, DialogModes.NO);
+
+        // Blend mode is part of the colour/tonality separation, so verify it
+        // instead of silently continuing with an incorrect Normal layer.
+        checkRef = new ActionReference();
+        checkRef.putProperty(s2t("property"), s2t("mode"));
+        checkRef.putEnumerated(s2t("layer"), s2t("ordinal"), s2t("targetEnum"));
+        checkDesc = executeActionGet(checkRef);
+        actual = checkDesc.getEnumerationValue(s2t("mode"));
+        if (actual != s2t(mode))
+            throw new Error("Face Color Match: failed to set layer blend mode to " + mode + " (actual: " + t2s(actual) + ")");
+    }
+
+    function createCurvesLayer(curves, useMaster, name, opacity, parentGroup, blendModeName) {
         var make = new ActionDescriptor(),
             ref = new ActionReference(),
             using = new ActionDescriptor(),
             curveType = new ActionDescriptor(),
-            adjustments = new ActionList();
+            adjustments = new ActionList(),
+            layer = null;
         ref.putClass(c2t("AdjL"));
         make.putReference(c2t("null"), ref);
         if (useMaster) adjustments.putObject(c2t("CrvA"), curveChannel("Cmps", curves.composite || [[0, 0], [255, 255]]));
@@ -1066,14 +1118,16 @@ function faceColorMatchApplyHistory() {
         using.putObject(c2t("Type"), c2t("Crvs"), curveType);
         make.putObject(c2t("Usng"), c2t("AdjL"), using);
         executeAction(c2t("Mk  "), make, DialogModes.NO);
-        try { app.activeDocument.activeLayer.name = name; } catch (_) { }
+        layer = app.activeDocument.activeLayer;
+        try { layer.name = name; } catch (_) { }
+        setActiveLayerBlendMode(blendModeName);
         try {
             var op = Number(opacity);
             if (isNaN(op)) op = 100;
-            app.activeDocument.activeLayer.opacity = Math.max(0, Math.min(100, op));
+            layer.opacity = Math.max(0, Math.min(100, op));
         } catch (_) { }
         if (parentGroup) {
-            try { app.activeDocument.activeLayer.move(parentGroup, ElementPlacement.INSIDE); } catch (_) { }
+            try { layer.move(parentGroup, ElementPlacement.INSIDE); } catch (_) { }
         }
     }
 
@@ -1147,18 +1201,22 @@ function faceColorMatchApplyHistory() {
             setDesc.putObject(c2t("T   "), s2t("colorLookup"), lookup);
             executeAction(c2t("setd"), setDesc, DialogModes.NO);
 
-            try { doc.activeLayer.name = name; } catch (_) { }
+            layer = doc.activeLayer;
+            try { layer.name = name; } catch (_) { }
+            setActiveLayerBlendMode("color");
             try {
                 var op = Number(opacity);
                 if (isNaN(op)) op = 100;
-                doc.activeLayer.opacity = Math.max(0, Math.min(100, op));
+                layer.opacity = Math.max(0, Math.min(100, op));
             } catch (_) { }
             if (parentGroup) {
-                try { doc.activeLayer.move(parentGroup, ElementPlacement.INSIDE); } catch (_) { }
+                try { layer.move(parentGroup, ElementPlacement.INSIDE); } catch (_) { }
             }
 
             // Both payloads are embedded into the Color Lookup descriptor.
-            // Disk files are cleaned in finally below.
+            // Their disk copies are removed centrally by applyMatchResult(),
+            // including payloads for layers that were never reached after an
+            // earlier failure.
             return {
                 imported: true,
                 method: "embedded device-link ICC"
@@ -1169,12 +1227,6 @@ function faceColorMatchApplyHistory() {
         } finally {
             if (cubeOpened) try { cubeFile.close(); } catch (_) { }
             if (profileOpened) try { profileFile.close(); } catch (_) { }
-
-            // The CUBE and ICC are transport payloads only. Delete them whether
-            // the import succeeded or failed; a failed layer is removed above.
-            try { if (cubeFile.exists) cubeFile.remove(); } catch (_) { }
-            try { if (profileFile.exists) profileFile.remove(); } catch (_) { }
-
         }
     }
 
@@ -1360,7 +1412,7 @@ function faceColorMatchApplyHistory() {
                 preset_folder: data.presetFolder,
                 preset_id: data.selectedPresetId,
                 preview_size: parseInt(data.previewSize, 10) || 1400,
-                lightness_balance: parseInt(data.lightnessBalance, 10) || 0,
+                tone_transfer: Math.max(0, Math.min(100, parseInt(data.toneTransfer, 10) || 0)),
                 protection_bias: parseInt(data.protectionBias, 10) || 0,
                 neutral_protection: Math.max(0, Math.min(100, parseInt(data.neutralProtection, 10) || 0)),
                 face_selection_mode: String(data.faceSelectionMode || "main")
@@ -1469,10 +1521,10 @@ function faceColorMatchApplyHistory() {
             if (isNaN(strength)) strength = 100;
 
             return {
-                actionDataVersion: 13,
+                actionDataVersion: 14,
                 selectedPresetId: String(cfg.data.selectedPresetId || ""),
                 strength: Math.round(strength),
-                lightnessBalance: Math.round(Number(cfg.data.lightnessBalance) || 0),
+                toneTransfer: Math.max(0, Math.min(100, Math.round(Number(cfg.data.toneTransfer) || 0))),
                 protectionBias: Math.round(Number(cfg.data.protectionBias) || 0),
                 neutralProtection: Math.max(0, Math.min(100, Math.round(Number(cfg.data.neutralProtection) || 0))),
                 faceSelectionMode: String(cfg.data.faceSelectionMode || "main"),
@@ -1524,8 +1576,10 @@ function faceColorMatchApplyHistory() {
                 cfg.data.selectedPresetId = String(values.selectedPresetId || "");
             if (values.strength !== undefined)
                 cfg.data.strength = Number(values.strength);
-            if (values.lightnessBalance !== undefined)
-                cfg.data.lightnessBalance = Number(values.lightnessBalance);
+            if (values.toneTransfer !== undefined)
+                cfg.data.toneTransfer = Number(values.toneTransfer);
+            else
+                cfg.data.toneTransfer = 100;
             if (values.protectionBias !== undefined)
                 cfg.data.protectionBias = Number(values.protectionBias);
             if (values.neutralProtection !== undefined)
@@ -1723,13 +1777,15 @@ function faceColorMatchApplyHistory() {
 
             if (loaded.neutralProtection === undefined)
                 loaded.neutralProtection = 0;
+            if (loaded.toneTransfer === undefined)
+                loaded.toneTransfer = 100;
 
             if (
                 loaded.presetFolder === undefined ||
                 loaded.selectedPresetId === undefined ||
                 loaded.previewSize === undefined ||
                 loaded.strength === undefined ||
-                loaded.lightnessBalance === undefined ||
+                loaded.toneTransfer === undefined ||
                 loaded.protectionBias === undefined ||
                 loaded.neutralProtection === undefined ||
                 loaded.faceSelectionMode === undefined ||
@@ -1767,7 +1823,7 @@ function faceColorMatchApplyHistory() {
                 previewSize: 1400,
                 settingsVersion: SETTINGS_VERSION,
                 strength: 100,
-                lightnessBalance: 0,
+                toneTransfer: 100,
                 protectionBias: 0,
                 neutralProtection: 0,
                 faceSelectionMode: "main",
@@ -1801,11 +1857,11 @@ function faceColorMatchApplyHistory() {
             d.layerName = String(
                 d.layerName || "Face Color Match"
             );
-            d.lightnessBalance = Math.max(
-                -100,
+            d.toneTransfer = Math.max(
+                0,
                 Math.min(
                     100,
-                    Math.round(Number(d.lightnessBalance) || 0)
+                    Math.round(Number(d.toneTransfer) || 0)
                 )
             );
             d.protectionBias = Math.max(
@@ -1822,7 +1878,6 @@ function faceColorMatchApplyHistory() {
                     Math.round(Number(d.neutralProtection) || 0)
                 )
             );
-            try { delete d.protectNeutrals; } catch (_) { }
             d.faceSelectionMode = String(d.faceSelectionMode || "main");
             if (d.faceSelectionMode != "central_average")
                 d.faceSelectionMode = "main";
@@ -1851,7 +1906,7 @@ function faceColorMatchApplyHistory() {
                 faceModeCentralAverage: "Центральные лица (среднее)",
                 faceSelectionModeHelp: "Основное лицо — текущая логика выбора главного лица по размеру и близости к центру. Центральные лица (среднее) — до 3 подходящих лиц ближе к центру кадра с усреднением измерений кожи.",
                 strength: "Сила",
-                lightnessBalance: "Тени / света",
+                toneTransfer: "Перенос тональности",
                 protectionBias: "Точность / защита",
                 neutralProtection: "Защита нейтралей",
                 apply: "Применить",
@@ -1864,9 +1919,9 @@ function faceColorMatchApplyHistory() {
                 deletePresetPrompt: "Удалить пресет «%s»?\n\nЭто действие нельзя отменить.",
                 deletePresetButton: "Удалить",
                 strengthHelp: "Общая сила применения найденной коррекции. 100% — полный эффект, меньшие значения ослабляют все созданные корректирующие слои как одну группу.",
-                lightnessBalanceHelp: "Приоритет коррекции светлоты по тональному диапазону. 0 = Auto. Отрицательные значения заметнее смещают коррекцию в тени, положительные — в света. Направление осветления или затемнения по-прежнему определяет образец. Крайние положения дополнительно перераспределяют силу между теневой и световой частью гладкой Tone-кривой, сохраняя проверки её безопасности.",
-                protectionBiasHelp: "Баланс точности и сохранности изображения. 0 = Auto. Алгоритм сравнивает несколько безопасных вариантов — от глобальных White Balance/Tone до полного residual LUT — и учитывает согласованность освещения между зонами лица. В сторону «Точность» сильнее приоритет минимального ΔE и допускается более сложная модель; в сторону «Защита» при близких результатах чаще выбирается более простая коррекция. Skin Match по-прежнему может усиливаться до 150% в Accuracy и ограничиваться до 60% в Safety.",
-                neutralProtectionHelp: "Защита серых и белых объектов от паразитного оттенка White Balance. 0% — дополнительный LUT не создаётся. При значении выше 0 создаётся Neutral Protect LUT с максимальной геометрически безопасной нейтрализацией, а ползунок линейно управляет прозрачностью его слоя. White Balance сохраняется.",
+                toneTransferHelp: "Сколько тональной составляющей переносить с образца. Цветовая архитектура WB/LUT рассчитывается независимо от этого ползунка. 0% — Tone отсутствует; 1–100% — одна и та же полная Tone Curve с соответствующей прозрачностью, поэтому изменение максимально плавное.",
+                protectionBiasHelp: "Баланс точности и сохранности изображения. 0 = Auto. Reference и семейство цветовой архитектуры выбираются один раз по Auto-якорю и не переключаются при движении ползунка. В сторону «Точность» плавно усиливается только уже выбранный Skin Match до рассчитанного безопасного предела; White Balance не усиливается сверх Auto. В сторону «Защита» White Balance и Skin Match плавно ослабляются. Tone остаётся отдельным этапом.",
+                neutralProtectionHelp: "Защита серых и белых объектов от паразитного оттенка. Neutral Protect больше не участвует в fitting и не может переключить reference или цветовую архитектуру. Ползунок линейно меняет только прозрачность отдельного Color-слоя поверх White Balance и Skin Match.",
                 historyApplyMatch: "Face Color Match",
                 updatePresetHelp: "Измерить текущий документ: добавить его к усреднённому эталону или полностью заменить эталон",
                 presetNamePrompt: "Имя нового пресета:",
@@ -1936,7 +1991,7 @@ function faceColorMatchApplyHistory() {
                 faceModeCentralAverage: "Central faces (average)",
                 faceSelectionModeHelp: "Main face keeps the current primary-face logic based on size and proximity to center. Central faces (average) uses up to 3 suitable faces nearest the frame center and averages their skin measurements.",
                 strength: "Strength",
-                lightnessBalance: "Shadows / highlights",
+                toneTransfer: "Tone transfer",
                 protectionBias: "Accuracy / safety",
                 neutralProtection: "Neutral protection",
                 apply: "Apply",
@@ -1949,9 +2004,9 @@ function faceColorMatchApplyHistory() {
                 deletePresetPrompt: "Delete preset “%s”?\n\nThis action cannot be undone.",
                 deletePresetButton: "Delete",
                 strengthHelp: "Overall strength of the fitted correction. 100% keeps the full effect; lower values reduce the opacity of the created adjustment group.",
-                lightnessBalanceHelp: "Tonal priority for lightness matching. 0 = Auto. Negative values shift correction more noticeably toward shadows; positive values toward highlights. The reference still determines whether each range is brightened or darkened. The extremes also redistribute strength between the shadow and highlight parts of the smooth Tone curve while keeping all safety checks.",
-                protectionBiasHelp: "Accuracy versus image protection. 0 = Auto. The algorithm compares several safe candidates, from global White Balance/Tone to the full residual LUT, and also checks illumination coherence across facial zones. Toward Accuracy, lower ΔE and more complex models are favored; toward Safety, simpler corrections win more often when results are close. Skin Match may still rise to 150% in Accuracy and is limited to 60% in Safety.",
-                neutralProtectionHelp: "Protects gray and white objects from unwanted White Balance tint. 0% creates no extra LUT. Above 0, a maximally geometry-safe Neutral Protect LUT is created and the slider linearly controls that layer opacity. White Balance remains active.",
+                toneTransferHelp: "How much reference tonality to transfer. The WB/LUT color architecture is computed independently of this slider. 0% creates no Tone layer; 1–100% uses the same full Tone Curve at the corresponding opacity for maximally smooth adjustment.",
+                protectionBiasHelp: "Accuracy versus image protection. 0 = Auto. Reference and colour-architecture family are selected once from an Auto anchor and never switch while this slider moves. Toward Accuracy only the already selected Skin Match is increased smoothly up to a measured safe cap; White Balance is never amplified beyond Auto. Toward Safety White Balance and Skin Match are attenuated smoothly. Tone remains independent.",
+                neutralProtectionHelp: "Protects gray and white objects from unwanted colour casts. Neutral Protect no longer participates in fitting and cannot switch the reference or colour architecture. The slider linearly controls only the opacity of a separate Color layer above White Balance and Skin Match.",
                 historyApplyMatch: "Face Color Match",
                 updatePresetHelp: "Measure the current document: add it to the averaged reference or replace the reference completely",
                 presetNamePrompt: "New preset name:",
