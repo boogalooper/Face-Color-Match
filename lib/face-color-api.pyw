@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 APP_NAME = "Face Color Match"
-VERSION = "0.22.9"
+VERSION = "0.22.14"
 API_PROTOCOL = 1
 API_HOST = "127.0.0.1"
 API_RECEIVE_PORT = 42971
@@ -34,6 +34,9 @@ IDLE_TIMEOUT_SECONDS = 30 * 60
 MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 MINIMUM_STAGE_GAIN = 0.1
 MAX_INDIVIDUAL_REFERENCE_HYPOTHESES = 2
+PIXEL_PROBE_SAMPLES = 16
+PIXEL_PROBE_MAX_ROWS = 64
+LUT_COLOR_PROBE_CELLS = 256
 SUPPORTED_PYTHON = {(3, minor) for minor in range(11, 15)}
 SUPPORTED_PYTHON_NAMES = ("3.14", "3.13", "3.12", "3.11")
 _NEUTRAL_PROTECT_LUT_CACHE: Dict[int, Dict[str, Any]] = {}
@@ -1230,7 +1233,9 @@ def _semantic_illumination_summary_from_pixels(
     }
 
 
-def _anchors_from_pixels(pixels: np.ndarray) -> List[Dict[str, Any]]:
+def _anchors_from_pixels(
+    pixels: np.ndarray, retain_samples: bool = False, retain_indices: bool = False,
+) -> List[Dict[str, Any]]:
     if pixels.shape[0] < 25:
         return []
     arr = pixels.astype(np.float32)
@@ -1277,37 +1282,23 @@ def _anchors_from_pixels(pixels: np.ndarray) -> List[Dict[str, Any]]:
             "count": int(sample.shape[0]),
             "spread": spread,
         })
+        if retain_samples:
+            indices = np.linspace(0, len(sample) - 1, min(PIXEL_PROBE_SAMPLES, len(sample))).round().astype(int)
+            result[-1]["pixel_sample"] = sample[indices].astype(np.uint8).tolist()
+            if retain_indices:
+                result[-1]["sample_indices"] = order[lo + indices].tolist()
     return result
 
 
-def _analyze_single_detected_face(
-    image: np.ndarray,
-    face: Dict[str, Any],
-    detected_face_count: int,
+def _measure_skin_regions(
+    rgb: np.ndarray,
+    skin_mask: np.ndarray,
+    zone_masks: Dict[str, np.ndarray],
+    landmarks: Sequence[Sequence[float]],
+    retain_samples: bool = False,
 ) -> Tuple[Dict[str, Any], np.ndarray]:
-    ih, iw = image.shape[:2]
-    bx, by, bw, bh = [float(v) for v in face["bbox"]]
-    bx = max(0.0, bx)
-    by = max(0.0, by)
-    bw = min(float(iw) - bx, bw)
-    bh = min(float(ih) - by, bh)
-    if bw < 32 or bh < 32:
-        raise ApiError(
-            "The detected face is too small for reliable color measurement.",
-            "FACE_TOO_SMALL",
-        )
-
-    patch_bgr, canonical_landmarks = canonical_face_patch(
-        image,
-        face,
-        256,
-    )
-    h, w = patch_bgr.shape[:2]
-    rgb = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2RGB)
-    skin_mask, zone_masks, quality = _skin_mask_from_patch(
-        rgb,
-        canonical_landmarks,
-    )
+    """Measure one pixel partition; filtering and illumination use only that partition."""
+    h, w = rgb.shape[:2]
     zones: Dict[str, Any] = {}
     all_zone_pixels: List[np.ndarray] = []
     seed_lab = None
@@ -1335,21 +1326,21 @@ def _analyze_single_detected_face(
             and np.count_nonzero(zone_mask) >= 25
         ):
             pixels = _robust_pixels(rgb, zone_mask)
-        anchors = _anchors_from_pixels(pixels)
+        anchors = _anchors_from_pixels(pixels, retain_samples=retain_samples)
         if anchors:
             zone_entry: Dict[str, Any] = {
                 "anchors": anchors,
                 "pixels": int(pixels.shape[0]),
             }
             core_rect = ILLUMINATION_ZONE_DEFS.get(name)
-            if core_rect is not None and canonical_landmarks:
+            if core_rect is not None and landmarks:
                 core_geom = _feature_safe_mask(
                     (h, w),
                     (
                         w * core_rect[0], h * core_rect[1],
                         w * core_rect[2], h * core_rect[3],
                     ),
-                    canonical_landmarks,
+                    landmarks,
                 )
                 core_mask = ((core_geom > 0) & (skin_mask > 0)).astype(np.uint8)
                 core_pixels = _finalize_skin_pixels(rgb, core_mask, seed_lab)
@@ -1358,12 +1349,6 @@ def _analyze_single_detected_face(
                     zone_entry["illumination"] = illumination
             zones[name] = zone_entry
             all_zone_pixels.append(pixels)
-
-    if len(zones) < 2:
-        raise ApiError(
-            "The face was found, but there are not enough reliable skin regions to measure.",
-            "INSUFFICIENT_SKIN",
-        )
 
     if all_zone_pixels:
         pooled = np.concatenate(all_zone_pixels, axis=0)
@@ -1375,6 +1360,96 @@ def _analyze_single_detected_face(
         else np.empty((0, 3), dtype=np.uint8)
     )
     pooled_anchors = _anchors_from_pixels(pooled)
+    return {
+        "zones": zones,
+        "pooled": {"anchors": pooled_anchors, "pixels": int(pooled.shape[0])},
+    }, pooled
+
+
+def _skin_validation_masks(skin_mask: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Fixed spatial blocks, shared by all overlapping zones, with a 1px gap.
+
+    Roughly one quarter of the canonical crop is reserved for validation.
+    The split never depends on the observed colours or the reference.
+    """
+    yy, xx = np.indices(skin_mask.shape)
+    control = (((xx // 8) + 2 * (yy // 8)) % 4 == 0).astype(np.uint8)
+    guard = cv2.dilate(control, np.ones((3, 3), dtype=np.uint8))
+    return (
+        ((skin_mask > 0) & (guard == 0)).astype(np.uint8),
+        ((skin_mask > 0) & (control > 0)).astype(np.uint8),
+    )
+
+
+def _skin_partition_is_usable(model: Dict[str, Any]) -> bool:
+    zones = model.get("zones") or {}
+    return bool(
+        len(zones) >= 3
+        and len((model.get("pooled") or {}).get("anchors") or []) >= 6
+        and sum(len(zone.get("anchors") or []) >= 6 for zone in zones.values()) >= 3
+        and int((model.get("pooled") or {}).get("pixels", 0)) >= 220
+    )
+
+
+def _analyze_single_detected_face(
+    image: np.ndarray,
+    face: Dict[str, Any],
+    detected_face_count: int,
+    independent_validation: bool = False,
+    retain_validation_pixels: bool = False,
+) -> Tuple[Dict[str, Any], np.ndarray]:
+    ih, iw = image.shape[:2]
+    bx, by, bw, bh = [float(v) for v in face["bbox"]]
+    bx = max(0.0, bx)
+    by = max(0.0, by)
+    bw = min(float(iw) - bx, bw)
+    bh = min(float(ih) - by, bh)
+    if bw < 32 or bh < 32:
+        raise ApiError(
+            "The detected face is too small for reliable color measurement.",
+            "FACE_TOO_SMALL",
+        )
+
+    patch_bgr, canonical_landmarks = canonical_face_patch(
+        image,
+        face,
+        256,
+    )
+    h, w = patch_bgr.shape[:2]
+    rgb = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2RGB)
+    skin_mask, zone_masks, quality = _skin_mask_from_patch(
+        rgb,
+        canonical_landmarks,
+    )
+    validation_measurement = None
+    validation_reason = "not-requested"
+    measurement = None
+    if independent_validation:
+        validation_reason = "face-too-small" if min(bw, bh) < 96 else "insufficient-partition-data"
+        if min(bw, bh) >= 96:
+            fit_mask, control_mask = _skin_validation_masks(skin_mask)
+            candidate, candidate_pixels = _measure_skin_regions(
+                rgb, fit_mask, zone_masks, canonical_landmarks
+            )
+            control, _ = _measure_skin_regions(
+                rgb, control_mask, zone_masks, canonical_landmarks, retain_samples=True
+            )
+            if _skin_partition_is_usable(candidate) and _skin_partition_is_usable(control):
+                measurement, pooled = candidate, candidate_pixels
+                validation_measurement = control
+                validation_reason = "spatial-block-holdout"
+    if measurement is None:
+        measurement, pooled = _measure_skin_regions(
+            rgb, skin_mask, zone_masks, canonical_landmarks,
+            retain_samples=independent_validation or retain_validation_pixels,
+        )
+    zones = measurement["zones"]
+    if len(zones) < 2:
+        raise ApiError(
+            "The face was found, but there are not enough reliable skin regions to measure.",
+            "INSUFFICIENT_SKIN",
+        )
+    pooled_anchors = measurement["pooled"]["anchors"]
     result = {
         "zones": zones,
         "pooled": {
@@ -1403,12 +1478,18 @@ def _analyze_single_detected_face(
             ),
         },
     }
+    if independent_validation:
+        result["validation_sampling"] = validation_reason
+        if validation_measurement is not None:
+            result["validation_measurement"] = validation_measurement
     return result, pooled
 
 
 def analyze_face(
     image: np.ndarray,
     face_selection_mode: Any = None,
+    independent_validation: bool = False,
+    capture_geometry: bool = False,
 ) -> Dict[str, Any]:
     faces = detect_faces(image)
     if not faces:
@@ -1434,6 +1515,7 @@ def analyze_face(
             image,
             face,
             len(faces),
+            independent_validation=independent_validation,
         )
         measured_models.append(model)
 
@@ -1444,7 +1526,23 @@ def analyze_face(
         result_face["selected_face_count"] = 1
         result_face["detected_face_count"] = int(len(faces))
         result["face"] = result_face
+        if capture_geometry:
+            result["_verification_faces"] = selected_faces
         return result
+
+    # If even one face cannot supply a holdout, retain the original full-data
+    # aggregate for every face. Re-measure only successful partitions; detection
+    # and correction fitting are never repeated by this fallback.
+    complete_holdout = all(
+        model.get("validation_measurement") is not None for model in measured_models
+    )
+    if independent_validation and not complete_holdout:
+        for index, model in enumerate(measured_models):
+            if model.get("validation_measurement") is not None:
+                measured_models[index], _ = _analyze_single_detected_face(
+                    image, selected_faces[index], len(faces),
+                    retain_validation_pixels=True,
+                )
 
     # Use the same robust quality-weighted aggregation path for multiple
     # selected faces and for multi-image reference presets. This avoids two
@@ -1483,6 +1581,20 @@ def analyze_face(
         ),
         "detected_face_count": int(len(faces)),
     }
+    if independent_validation:
+        if complete_holdout:
+            controls = []
+            for model in measured_models:
+                control = dict(model["validation_measurement"])
+                control["face"] = model["face"]
+                control["quality"] = model["quality"]
+                controls.append(control)
+            merged["validation_measurement"] = aggregate_reference_models(controls)
+            merged["validation_sampling"] = "spatial-block-holdout"
+        else:
+            merged["validation_sampling"] = "partial-face-support"
+    if capture_geometry:
+        merged["_verification_faces"] = selected_faces
     return merged
 
 
@@ -3077,6 +3189,7 @@ def _fit_post_color_tone_overlay(
     tone_transfer: float,
     minimum_gain: float,
     additional_collateral_states: Optional[List[np.ndarray]] = None,
+    pixel_probe: Optional[Dict[str, Any]] = None,
 ) -> Tuple[
     Optional[List[List[int]]],
     Optional[Dict[str, List[List[int]]]],
@@ -3120,6 +3233,17 @@ def _fit_post_color_tone_overlay(
         return None, None, base_fit, base_validation, empty_diag
 
     full_curves = _smooth_tone_curves(full_curve)
+    tone_pixel_probe = None
+    tone_full_pixels = None
+    if pixel_probe is not None:
+        colour_pixels = _prepare_collateral_pixels(
+            pixel_probe["pixels"], wb_curves, skin_lut, neutral_lut,
+            neutral_strength, wb_opacity, skin_opacity,
+        )
+        tone_pixel_probe = _pixel_probe_rebase(pixel_probe, colour_pixels)
+        tone_full_pixels = _blend_luminosity_array(
+            colour_pixels, _apply_curve_set_array(colour_pixels, full_curves)
+        )
 
     # Build the colour-corrected collateral state once.  This is independent of
     # Tone Transfer and exactly matches Photoshop's bottom-up colour stack.
@@ -3222,6 +3346,14 @@ def _fit_post_color_tone_overlay(
                     original_pixels, scenario_after
                 )["safe"]
             ):
+                return False
+        if tone_pixel_probe is not None:
+            before = tone_pixel_probe["pixels"]
+            after = before + amount * (tone_full_pixels - before)
+            summary = _pixel_probe_summary(tone_pixel_probe, after)
+            if not _pixel_probe_check(tone_pixel_probe, after, "tone", summary=summary)["safe"]:
+                return False
+            if not _pixel_probe_check(pixel_probe, after, "skin", summary=summary)["safe"]:
                 return False
         return True
 
@@ -3881,12 +4013,56 @@ def _smooth_skin_base_delta_lab(
 
 
 
+def _collateral_sample_indices(pixels: np.ndarray, max_pixels: int) -> np.ndarray:
+    """Bounded deterministic mix of spatial coverage and colour diversity.
+
+    At least 75% of the budget follows image order with jittered strata. Up to
+    25% preserves representatives of RGB bins, including separate bins near
+    channel endpoints. No colours are averaged or synthetic pixels generated.
+    """
+    count = int(len(pixels))
+    limit = max(0, int(max_pixels))
+    if count <= limit:
+        return np.arange(count, dtype=np.intp)
+    if limit == 0:
+        return np.empty(0, dtype=np.intp)
+
+    rgb = np.clip(np.asarray(pixels), 0, 255).astype(np.uint8, copy=False)
+    # 8^3 coarse RGB bins, with independent low/high endpoint flags. This
+    # cheap integer partition needs neither full-frame Lab nor HSV conversion.
+    codes = (rgb[:, 0].astype(np.int32) >> 5)
+    codes += (rgb[:, 1].astype(np.int32) >> 5) * 8
+    codes += (rgb[:, 2].astype(np.int32) >> 5) * 64
+    codes += np.any(rgb <= 3, axis=1).astype(np.int32) * 512
+    codes += np.any(rgb >= 252, axis=1).astype(np.int32) * 1024
+    counts = np.bincount(codes, minlength=2048)
+    first = np.full(2048, count, dtype=np.intp)
+    np.minimum.at(first, codes, np.arange(count, dtype=np.intp))
+    occupied = np.flatnonzero(counts)
+    diversity_budget = limit // 4
+    # Rare bins first; deterministic hash prevents RGB channel order from
+    # deciding between equally frequent bins when the budget is tight.
+    tie = (occupied.astype(np.int64) * 2654435761) % 4294967296
+    order = np.lexsort((tie, counts[occupied]))
+    diversity = first[occupied[order[:diversity_budget]]]
+
+    # Golden-ratio jitter avoids the repeated-column aliases of a fixed stride.
+    spatial_budget = limit - len(diversity)
+    strata = np.arange(spatial_budget, dtype=np.float64)
+    offsets = np.mod(0.5 + strata * 0.6180339887498949, 1.0)
+    spatial = np.floor((strata + offsets) * count / spatial_budget).astype(np.intp)
+    selected = np.unique(np.concatenate((spatial, diversity)))
+    # Duplicate representatives can make the sample slightly smaller. Do not
+    # repeat rare pixels merely to fill the budget and inflate their weight.
+    return selected
+
+
 def _sample_collateral_pixels(
     full_rgb: Optional[np.ndarray],
     face_bbox: Optional[Sequence[float]],
     max_pixels: int = 3600,
 ) -> np.ndarray:
-    """Sample actual image pixels outside an expanded face area."""
+    """Sample outside-face pixels while retaining small colours and endpoint values."""
     if full_rgb is None:
         return np.empty((0, 3), dtype=np.float64)
 
@@ -3911,20 +4087,9 @@ def _sample_collateral_pixels(
     if pixels.size == 0:
         return np.empty((0, 3), dtype=np.float64)
 
-    useful = (
-        (np.min(pixels, axis=1) >= 4)
-        & (np.max(pixels, axis=1) <= 251)
-    )
-    pixels = pixels[useful]
-    if pixels.shape[0] == 0:
-        return np.empty((0, 3), dtype=np.float64)
+    indices = _collateral_sample_indices(pixels, max_pixels)
+    return pixels[indices].astype(np.float64)
 
-    if pixels.shape[0] > int(max_pixels):
-        step = int(math.ceil(
-            pixels.shape[0] / float(max_pixels)
-        ))
-        pixels = pixels[::step][:int(max_pixels)]
-    return pixels.astype(np.float64)
 
 
 def _scene_neutral_wb_stats(
@@ -5264,7 +5429,7 @@ def build_match_datasets(
     target: Dict[str, Any],
     reference: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """Build pooled fit data and spatially independent validation rows.
+    """Build fit rows and target holdout rows when spatial sampling is available.
 
     Legacy zone-to-zone pairs are diagnostics in pooled mode, not a
     prerequisite.  This matters for older/partial presets whose pooled skin
@@ -5272,7 +5437,11 @@ def build_match_datasets(
     absent.
     """
     fit_rows = _build_pooled_fit_rows(target, reference)
-    validation_rows = _build_manifold_validation_rows(target, reference)
+    control = target.get("validation_measurement")
+    validation_target = control if isinstance(control, dict) else target
+    sampling = str(target.get("validation_sampling") or "legacy-shared-measurements")
+    independent = isinstance(control, dict)
+    validation_rows = _build_manifold_validation_rows(validation_target, reference)
     illumination_rows = _build_semantic_illumination_rows(target, reference)
     semantic_residual_groups = _build_semantic_residual_groups(target, reference)
     try:
@@ -5290,6 +5459,8 @@ def build_match_datasets(
             "illumination_rows": illumination_rows,
             "semantic_residual_groups": semantic_residual_groups,
             "mode": "pooled-skin-manifold",
+            "validation_independent_pixels": independent,
+            "validation_sampling": sampling,
         }
 
     if len(legacy_rows) < 6:
@@ -5299,13 +5470,26 @@ def build_match_datasets(
         )
 
     fallback = [dict(row) for row in legacy_rows]
+    fallback_validation = []
+    if independent:
+        try:
+            fallback_validation = build_correspondences(validation_target, reference)
+        except ApiError as exc:
+            if exc.code != "INSUFFICIENT_MATCH_DATA":
+                raise
+    if len(fallback_validation) < 6:
+        fallback_validation = [dict(row) for row in fallback]
+        independent = False
+        sampling = "legacy-shared-measurements"
     return {
         "fit_rows": fallback,
-        "validation_rows": [dict(row) for row in fallback],
+        "validation_rows": fallback_validation,
         "legacy_zone_rows": legacy_rows,
         "illumination_rows": illumination_rows,
         "semantic_residual_groups": semantic_residual_groups,
         "mode": "legacy-zone-fallback",
+        "validation_independent_pixels": independent,
+        "validation_sampling": sampling,
     }
 
 
@@ -5477,14 +5661,33 @@ def _build_safe_neutral_protect_lut(size: int = 33) -> Dict[str, Any]:
                 high = mid
         safe_strength = max(0.0, min(1.0, low * 0.985))
 
-    outputs = nodes + safe_strength * (np.asarray(raw["outputs"]) - nodes)
-    baked = {
-        "size": grid_size,
-        "nodes": nodes.copy(),
-        "outputs": np.clip(outputs, 0.0, 255.0),
-        "neutral_internal_strength": float(safe_strength),
-    }
-    baked["neutral_geometry"] = _lut_geometry_stats(baked, 1.0)
+    def bake(strength: float) -> Dict[str, Any]:
+        return {
+            "size": grid_size, "nodes": nodes.copy(),
+            "outputs": np.clip(nodes + strength * (np.asarray(raw["outputs"]) - nodes), 0.0, 255.0),
+            "neutral_internal_strength": float(strength),
+        }
+
+    baked = bake(safe_strength)
+    detail = _lut_detailed_geometry_stats(baked)
+    if not _lut_detailed_geometry_is_safe(detail):
+        low, high = 0.0, safe_strength
+        for _ in range(12):
+            mid = 0.5 * (low + high)
+            trial = bake(mid)
+            if _lut_detailed_geometry_is_safe(_lut_detailed_geometry_stats(trial)):
+                low = mid
+            else:
+                high = mid
+        baked = bake(low * 0.985)
+        detail = _lut_detailed_geometry_stats(baked)
+    geometry = _lut_geometry_stats(baked, 1.0)
+    if not (_lut_geometry_is_safe(geometry) and _lut_detailed_geometry_is_safe(detail)):
+        baked = bake(0.0)
+        geometry = _lut_geometry_stats(baked, 1.0)
+        detail = _lut_detailed_geometry_stats(baked)
+    baked["neutral_geometry"] = geometry
+    baked["neutral_geometry_detail"] = detail
     _NEUTRAL_PROTECT_LUT_CACHE[grid_size] = baked
     return baked
 
@@ -5667,16 +5870,20 @@ def _lut_collateral_stats(
             "max": 0.0,
         }
 
-    if arr.shape[0] > int(max_pixels):
-        step = int(math.ceil(arr.shape[0] / float(max_pixels)))
-        arr = arr[::step][:int(max_pixels)]
-
-    if before_lab is None:
-        baseline_lab = _lab_array_from_rgb(arr)
-    else:
+    original_count = arr.shape[0]
+    indices = _collateral_sample_indices(arr, max_pixels)
+    arr = arr[indices]
+    if arr.shape[0] == 0:
+        return {"count": 0.0, "affected_fraction": 0.0, "mean": 0.0,
+                "p95": 0.0, "p99": 0.0, "max": 0.0}
+    if before_lab is not None:
         baseline_lab = np.asarray(before_lab, dtype=np.float64).reshape(-1, 3)
-        if baseline_lab.shape[0] != arr.shape[0]:
+        if baseline_lab.shape[0] == original_count:
+            baseline_lab = baseline_lab[indices]
+        else:
             baseline_lab = _lab_array_from_rgb(arr)
+    else:
+        baseline_lab = _lab_array_from_rgb(arr)
     corrected = _apply_color_lut_array(
         arr,
         lut,
@@ -5725,6 +5932,10 @@ def _lut_geometry_stats(
         displacement[:-1, :-1, 1:],
         displacement[:-1, 1:, :-1],
         displacement[1:, :-1, :-1],
+        displacement[:-1, 1:, 1:],
+        displacement[1:, :-1, 1:],
+        displacement[1:, 1:, :-1],
+        displacement[1:, 1:, 1:],
     ]) >= 0.08
     active_count = int(np.count_nonzero(active))
     if active_count == 0:
@@ -5794,6 +6005,112 @@ def _lut_geometry_stats(
             np.count_nonzero(newly_clipped) / active_nodes
         ),
     }
+
+
+def _lut_detailed_geometry_stats(
+    lut: Dict[str, Any],
+    colour_checks: Sequence[Tuple[float, float]] = ((1.0, 0.0),),
+) -> Dict[str, Any]:
+    """Inspect all eight corners + centre; probe the actual Color mapping.
+
+    Raw trilinear Jacobians are analytic. Color derivatives are finite
+    differences at up to two interior locations in 256 active cells. This is
+    a stronger sampled guard, not a proof of invertibility everywhere.
+    """
+    size = int(lut["size"])
+    shape = (size, size, size, 3)
+    nodes = np.asarray(lut["nodes"], dtype=np.float64).reshape(shape)
+    output = np.asarray(lut["outputs"], dtype=np.float64).reshape(shape)
+    step = 255.0 / (size - 1)
+    displacement = np.linalg.norm(output - nodes, axis=3)
+    slices = [(slice(b, b + size - 1), slice(g, g + size - 1), slice(r, r + size - 1))
+              for b in (0, 1) for g in (0, 1) for r in (0, 1)]
+    active = np.maximum.reduce([displacement[part] for part in slices]) >= 0.08
+    indices = np.flatnonzero(active)
+    raw = _identity_geometry_stats()
+    if len(indices) == 0:
+        return {"raw": raw, "colour": [], "colour_probe_cells": 0}
+    corners = [output[part].reshape(-1, 3)[indices] for part in slices]
+    c0, cr, cg, crg, cb, crb, cgb, crgb = corners
+    ar, ag, ab = cr - c0, cg - c0, cb - c0
+    arg = crg - cr - cg + c0
+    arb = crb - cr - cb + c0
+    agb = cgb - cg - cb + c0
+    argb = crgb - crg - crb - cgb + cr + cg + cb - c0
+    positions = [(float(r), float(g), float(b)) for b in (0, 1) for g in (0, 1) for r in (0, 1)]
+    positions.append((0.5, 0.5, 0.5))
+    determinants = []
+    for r, g, b in positions:
+        dr = ar + g * arg + b * arb + g * b * argb
+        dg = ag + r * arg + b * agb + r * b * argb
+        db = ab + r * arb + g * agb + r * g * argb
+        determinants.append(np.einsum("ij,ij->i", dr, np.cross(dg, db)) / (step ** 3))
+    determinants = np.asarray(determinants)
+    worst = np.min(determinants, axis=0)
+    folded = int(np.count_nonzero(worst <= 0.0))
+    raw = {
+        "active_cells": float(len(indices)), "folded_cells": float(folded),
+        "folded_fraction": float(folded / len(indices)),
+        "min_determinant": float(np.min(worst)),
+        "p01_determinant": float(np.percentile(worst, 1.0)),
+        "centre_min_determinant": float(np.min(determinants[-1])),
+        "jacobian_locations": float(9 * len(indices)),
+    }
+    if folded:
+        return {"raw": raw, "colour": [], "colour_probe_cells": 0}
+
+    # Half the cell budget covers the active range; half targets the weakest
+    # raw determinants. Sampling is independent of sliders and photo size.
+    count = min(LUT_COLOR_PROBE_CELLS, len(indices))
+    if len(indices) <= count:
+        chosen = np.arange(len(indices))
+    else:
+        covering = np.linspace(0, len(indices) - 1, count // 2).round().astype(int)
+        risky = np.argpartition(worst, count // 2 - 1)[:count // 2]
+        chosen = np.unique(np.concatenate((covering, risky)))
+    origins = nodes[:-1, :-1, :-1].reshape(-1, 3)[indices[chosen]]
+    weakest_positions = np.asarray(positions)[np.argmin(determinants[:, chosen], axis=0)]
+    # Inset the weakest corner to avoid grid and gamut-boundary derivatives.
+    inset = 0.125 + 0.75 * weakest_positions
+    points = np.concatenate((origins + 0.5 * step, origins + inset * step))
+    epsilon = step * 0.001
+    axes = np.eye(3)[None, :, :] * epsilon
+    plus = points[:, None, :] + axes
+    minus = points[:, None, :] - axes
+    inputs = np.concatenate((plus.reshape(-1, 3), minus.reshape(-1, 3)))
+    transformed = _apply_color_lut_array(inputs, lut, 1.0).reshape(2, len(points), 3, 3)
+    full_j = np.swapaxes((transformed[0] - transformed[1]) / (2 * epsilon), 1, 2)
+    colour = []
+    identity = np.eye(3)[None, :, :]
+    for opacity, bias in colour_checks:
+        amount = float(np.clip(opacity, 0.0, 1.0))
+        jacobian = identity + amount * (full_j - identity)
+        det = np.linalg.det(jacobian)
+        gram = np.swapaxes(jacobian, 1, 2) @ jacobian
+        singular = np.sqrt(np.maximum(0.0, np.linalg.eigvalsh(gram)))
+        stats = {
+            "active_cells": float(len(points)),
+            "folded_cells": float(np.count_nonzero(det <= 0.0)),
+            "folded_fraction": float(np.mean(det <= 0.0)),
+            "min_determinant": float(np.min(det)),
+            "p01_determinant": float(np.percentile(det, 1.0)),
+            "p01_min_singular": float(np.percentile(singular[:, 0], 1.0)),
+            "p99_max_singular": float(np.percentile(singular[:, -1], 99.0)),
+        }
+        colour.append({"opacity": amount, "protection_bias": float(bias), "geometry": stats})
+    return {"raw": raw, "colour": colour, "colour_probe_cells": int(len(chosen))}
+
+
+def _lut_detailed_geometry_is_safe(stats: Dict[str, Any], protection_bias: float = 0.0) -> bool:
+    # This pass adds determinant and Color-Jacobian measurements. Curvature,
+    # raw singular values and node clipping remain in the existing fast pass;
+    # do not report fabricated measurements for them in the detail diagnostics.
+    raw_gate = dict(_identity_geometry_stats(), **stats["raw"])
+    if not _lut_geometry_is_safe(raw_gate, protection_bias):
+        return False
+    return all(_lut_geometry_is_safe(
+        dict(_identity_geometry_stats(), **item["geometry"]), item["protection_bias"]
+    ) for item in stats["colour"])
 
 
 def _refinement_lightness_stats(
@@ -6081,16 +6398,8 @@ def _identity_geometry_stats() -> Dict[str, float]:
     }
 
 
-def _validation_color_stage_is_safe(
-    before_rows: List[Dict[str, Any]],
-    after_rows: List[Dict[str, Any]],
-    protection_bias: float,
-    stage: str = "skin",
-) -> Tuple[bool, Dict[str, float]]:
-    """Independent zone validation for a strictly colour-only stage."""
-    if not before_rows:
-        return True, _stage_color_stats(before_rows, after_rows)
-    stats = _stage_color_stats(before_rows, after_rows)
+def _validation_colour_limits(protection_bias: float, stage: str) -> Tuple[float, float, float, float]:
+    """Shared limits for anchor and real-pixel colour validation."""
     t = _accuracy_profile_mix(protection_bias)
     stage_key = str(stage or "skin").lower()
     if stage_key == "wb":
@@ -6108,6 +6417,20 @@ def _validation_color_stage_is_safe(
         min_nonworse = _lerp(0.56, 0.36, t)
         max_p75 = _lerp(0.32, 0.90, t)
         cheek_worsening = _lerp(0.16, 0.55, t)
+    return mean_worsening, min_nonworse, max_p75, cheek_worsening
+
+
+def _validation_color_stage_is_safe(
+    before_rows: List[Dict[str, Any]],
+    after_rows: List[Dict[str, Any]],
+    protection_bias: float,
+    stage: str = "skin",
+) -> Tuple[bool, Dict[str, float]]:
+    """Independent zone validation for a strictly colour-only stage."""
+    if not before_rows:
+        return True, _stage_color_stats(before_rows, after_rows)
+    stats = _stage_color_stats(before_rows, after_rows)
+    mean_worsening, min_nonworse, max_p75, cheek_worsening = _validation_colour_limits(protection_bias, stage)
 
     safe = bool(
         float(stats["after"]) <= float(stats["before"]) + mean_worsening
@@ -6227,6 +6550,7 @@ def _max_safe_skin_scale(
     collateral_before_lab: np.ndarray,
     lut: Optional[Dict[str, Any]],
     maximum: float = 1.50,
+    pixel_probe: Optional[Dict[str, Any]] = None,
 ) -> float:
     """Find one slider-independent Accuracy cap for the selected LUT."""
     if lut is None:
@@ -6309,6 +6633,10 @@ def _max_safe_skin_scale(
                 )
             ):
                 return False
+            if pixel_probe is not None:
+                pixel_output = _apply_color_lut_array(pixel_probe["pixels"], candidate, opacity)
+                if not _pixel_probe_check(pixel_probe, pixel_output, "skin", profile_bias)["safe"]:
+                    return False
 
         if auto_reconstructed_fit is not None and auto_reconstructed_validation is not None:
             auto_reconstructed_collateral = _apply_color_lut_array(
@@ -6323,7 +6651,10 @@ def _max_safe_skin_scale(
 
         # Geometry belongs to the LUT itself and is strictest at the endpoint.
         geometry = _lut_geometry_stats(candidate, 1.0)
-        return bool(_lut_geometry_is_safe(geometry, -100.0))
+        if not _lut_geometry_is_safe(geometry, -100.0):
+            return False
+        detail = _lut_detailed_geometry_stats(candidate, checks)
+        return _lut_detailed_geometry_is_safe(detail, -100.0)
 
     upper = float(max(1.0, maximum))
     if safe(upper):
@@ -6814,7 +7145,7 @@ def _candidate_bootstrap_stability(
     before_rows: List[Dict[str, Any]],
     after_rows: List[Dict[str, Any]],
 ) -> Dict[str, float]:
-    """Measure whether a candidate improvement survives leaving one zone out."""
+    """Measure score sensitivity to zones; this does not refit or estimate generalization."""
     neutral = {
         "stability": 1.0,
         "positive_fraction": 1.0,
@@ -6963,6 +7294,133 @@ def _residual_promotion_evidence(
     }
 
 
+def _pixel_probe_summary(probe: Dict[str, Any], pixels: np.ndarray) -> Dict[str, Any]:
+    """Re-measure fixed groups after transforming their actual RGB samples."""
+    groups = np.asarray(pixels, dtype=np.float64).reshape(-1, PIXEL_PROBE_SAMPLES, 3)
+    medians = np.median(groups, axis=1)
+    labs = _lab_array_from_rgb(groups.reshape(-1, 3)).reshape(groups.shape)
+    lab_centers = np.median(labs, axis=1)
+    deviations = np.linalg.norm(labs[:, :, 1:] - lab_centers[:, None, 1:], axis=2)
+    spread = np.median(deviations, axis=1)
+    center_labs = _lab_array_from_rgb(medians)
+    reference_labs = probe["reference_labs"]
+    colour_reference = reference_labs.copy()
+    colour_reference[:, 0] = center_labs[:, 0]
+    colour_errors = np.asarray([delta_e_2000(a, b) for a, b in zip(center_labs, colour_reference)])
+    full_errors = np.asarray([delta_e_2000(a, b) for a, b in zip(center_labs, reference_labs)])
+    return {"median_rgb": medians, "spread": spread, "colour_errors": colour_errors, "full_errors": full_errors}
+
+
+def _prepare_pixel_probe(rows: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Prepare at most 1024 pixel evaluations; no samples are used for fitting."""
+    chosen = []
+    samples = []
+    counts = []
+    for row in rows:
+        raw = row["target"].get("pixel_sample")
+        if not isinstance(raw, (list, tuple)) or len(raw) < 8:
+            continue
+        arr = np.asarray(raw, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[1] != 3 or not np.all(np.isfinite(arr)):
+            continue
+        indices = np.linspace(0, len(arr) - 1, PIXEL_PROBE_SAMPLES).round().astype(int)
+        samples.append(np.clip(arr[indices], 0.0, 255.0))
+        chosen.append(row)
+        counts.append(min(len(arr), PIXEL_PROBE_SAMPLES))
+    if len(chosen) < 6:
+        return None
+    if len(chosen) > PIXEL_PROBE_MAX_ROWS:
+        indices = np.linspace(0, len(chosen) - 1, PIXEL_PROBE_MAX_ROWS).round().astype(int)
+        chosen = [chosen[i] for i in indices]
+        samples = [samples[i] for i in indices]
+        counts = [counts[i] for i in indices]
+    probe = {"rows": chosen, "pixels": np.asarray(samples).reshape(-1, 3), "sample_count": int(sum(counts))}
+    probe["reference_labs"] = np.asarray([_reference_lab_from_anchor(row["reference"]) for row in chosen])
+    probe["weights"] = np.asarray([max(1e-4, float(row.get("weight", 1.0))) for row in chosen])
+    probe["cheek_masks"] = [np.asarray([row.get("zone") == zone for row in chosen]) for zone in ("left_cheek", "right_cheek")]
+    probe["summary"] = _pixel_probe_summary(probe, probe["pixels"])
+    return probe
+
+
+def _pixel_probe_rebase(probe: Optional[Dict[str, Any]], pixels: np.ndarray) -> Optional[Dict[str, Any]]:
+    if probe is None:
+        return None
+    result = dict(probe)
+    result["pixels"] = np.asarray(pixels, dtype=np.float64)
+    result["summary"] = _pixel_probe_summary(result, result["pixels"])
+    return result
+
+
+def _pixel_probe_error_check(
+    probe: Dict[str, Any], before: np.ndarray, after: np.ndarray,
+    limits: Tuple[float, float, float, float],
+) -> Tuple[bool, Dict[str, float]]:
+    """Same weighted error gates as row validation, with cached reference errors."""
+    weights = probe["weights"]
+    total = float(np.sum(weights))
+    mean_before = float(np.sum(weights * before) / total)
+    mean_after = float(np.sum(weights * after) / total)
+    delta = after - before
+    nonworse = float(np.sum(weights[delta <= 0.12]) / total)
+    order = np.argsort(delta)
+    cdf = np.cumsum(weights[order]) / total
+    p75_index = min(len(order) - 1, int(np.searchsorted(cdf, 0.75)))
+    p75 = float(delta[order[p75_index]])
+    mean_limit, fraction_limit, p75_limit, cheek_limit = limits
+    safe = mean_after <= mean_before + mean_limit and nonworse >= fraction_limit and p75 <= p75_limit
+    if safe:
+        for mask in probe["cheek_masks"]:
+            if np.any(mask):
+                before_cheek = float(np.average(before[mask], weights=weights[mask]))
+                after_cheek = float(np.average(after[mask], weights=weights[mask]))
+                if before_cheek > 0.0 and after_cheek > before_cheek + cheek_limit:
+                    safe = False
+                    break
+    return bool(safe), {"before": mean_before, "after": mean_after, "gain": mean_before - mean_after}
+
+
+def _pixel_probe_check(
+    probe: Optional[Dict[str, Any]], pixels: Optional[np.ndarray],
+    stage: str = "skin", protection_bias: float = 0.0,
+    summary: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Conservative veto for misleading medians, severe chroma collapse or clipping."""
+    if probe is None or pixels is None:
+        return {"available": False, "safe": True, "reason": "no-pixel-samples", "count": 0}
+    before = probe["summary"]
+    after = summary if summary is not None else _pixel_probe_summary(probe, pixels)
+    colour_safe, colour = _pixel_probe_error_check(
+        probe, before["colour_errors"], after["colour_errors"],
+        _validation_colour_limits(protection_bias, "wb" if stage == "wb" else "skin"),
+    )
+    tone_safe = True
+    if stage == "tone":
+        tone_safe, _ = _pixel_probe_error_check(
+            probe, before["full_errors"], after["full_errors"], (0.08, 0.60, 0.26, 0.14)
+        )
+    spread0, spread1 = before["spread"], after["spread"]
+    weights = probe["weights"]
+    # Do not veto ordinary saturation adjustment or low-level sampling noise.
+    # Only a severe relative AND absolute change over substantial support counts.
+    collapse = (spread0 >= 0.8) & (spread1 < 0.25 * spread0) & (spread0 - spread1 > 0.6)
+    expansion = (spread1 > 3.0 * np.maximum(spread0, 0.5)) & (spread1 - spread0 > 2.5)
+    collapsed = float(np.average(collapse, weights=weights))
+    expanded = float(np.average(expansion, weights=weights))
+    texture_safe = collapsed <= 0.25 and expanded <= 0.25
+    clipping = _global_stage_pixel_safety(probe["pixels"], pixels)
+    safe = bool(colour_safe and tone_safe and texture_safe and clipping["safe"])
+    reason = ("colour-worsening" if not colour_safe else "tone-worsening" if not tone_safe
+              else "chroma-spread" if not texture_safe else "clipping" if not clipping["safe"] else "ok")
+    return {
+        "available": True, "safe": safe, "reason": reason, "count": probe["sample_count"],
+        "groups": len(probe["rows"]), "colour_before": float(colour["before"]),
+        "colour_after": float(colour["after"]), "colour_gain": float(colour["gain"]),
+        "collapse_fraction": collapsed, "expansion_fraction": expanded,
+        "texture_safe": bool(texture_safe), "clipping_safe": bool(clipping["safe"]),
+        "new_clipping_fraction": float(clipping["new_clipping_fraction"]),
+    }
+
+
 def _architecture_candidate_export_safety(
     candidate: Dict[str, Any],
     fit_rows: List[Dict[str, Any]],
@@ -7041,9 +7499,16 @@ def _architecture_candidate_export_safety(
         and not _collateral_is_catastrophic(collateral, False, 0.0)
         and _lut_geometry_is_safe(geometry, 0.0)
     )
+    detail = None
+    detail_safe = True
+    if safe:
+        detail = _lut_detailed_geometry_stats(skin_lut)
+        detail_safe = _lut_detailed_geometry_is_safe(detail)
+        safe = bool(safe and detail_safe)
+    candidate["lut_geometry_detail"] = detail
     return safe, {
         "safe": safe,
-        "reason": "ok" if safe else "skin-final-gate",
+        "reason": "lut-interior-or-colour" if not detail_safe else "ok" if safe else "skin-final-gate",
         "fit_gain": float(fit_stats["gain"]),
         "fit_nonworse_fraction": float(fit_stats["nonworse_fraction"]),
         "fit_p75_worsening": float(fit_stats["p75_worsening"]),
@@ -7203,11 +7668,13 @@ def fit_smooth_match(
     before_original = float(_rows_delta_e_identity(fit_rows))
     before_color_error = float(_rows_color_error(fit_rows))
     validation_before = float(_rows_delta_e_identity(validation_rows))
+    pixel_probe = _prepare_pixel_probe(validation_rows)
     legacy_before = float(_rows_delta_e_identity(legacy_zone_rows))
     collateral_raw = _sample_collateral_pixels(
         full_rgb,
         (target_model.get("face") or {}).get("bbox"),
     )
+    collateral_lut_raw = collateral_raw[_collateral_sample_indices(collateral_raw, 1400)]
     illumination_rows = illumination_rows or []
     semantic_residual_groups = semantic_residual_groups or []
     domain_diag = _domain_shift_diagnostics(
@@ -7326,15 +7793,12 @@ def fit_smooth_match(
     # 3) Primary smooth Skin model, selected on fit + zone validation.
     # --------------------------------------------------------
     collateral_prepared = _prepare_collateral_pixels(
-        collateral_raw,
+        collateral_lut_raw,
         wb_curves if wb_used else None,
         None,
         neutral_lut,
         neutral_strength,
     )
-    if collateral_prepared.shape[0] > 1400:
-        step = int(math.ceil(collateral_prepared.shape[0] / 1400.0))
-        collateral_prepared = collateral_prepared[::step][:1400]
     collateral_before_lab = (
         _lab_array_from_rgb(collateral_prepared)
         if collateral_prepared.shape[0]
@@ -7660,6 +8124,19 @@ def fit_smooth_match(
             validation_rows,
             skin_minimum_gain,
         )
+        pixel_stats = {"available": False, "safe": True, "reason": "anchor-veto", "count": 0}
+        if export_safe and pixel_probe is not None:
+            pixel_output = _prepare_collateral_pixels(
+                pixel_probe["pixels"], candidate.get("wb_curves"), candidate.get("skin_lut"),
+                candidate.get("neutral_lut"), float(candidate.get("neutral_strength", 0.0)),
+            )
+            pixel_stats = _pixel_probe_check(
+                pixel_probe, pixel_output, "wb" if candidate["name"] == "white_balance" else "skin"
+            )
+            if not pixel_stats["safe"]:
+                export_safe = False
+                export_safety = dict(export_safety, safe=False, reason="pixel-" + pixel_stats["reason"])
+        candidate["pixel_validation"] = pixel_stats
         candidate["export_safe"] = bool(export_safe)
         candidate["export_safety"] = export_safety
         scored = _architecture_candidate_score(
@@ -7669,6 +8146,7 @@ def fit_smooth_match(
             domain_diag,
         )
         scored["export_safe"] = bool(export_safe)
+        scored["pixel_validation"] = pixel_stats
         scored["export_safety_reason"] = str(export_safety.get("reason") or "")
         architecture_scores.append(scored)
         candidate["architecture_score"] = float(scored["score"])
@@ -7844,16 +8322,18 @@ def fit_smooth_match(
         if base_wb_curves else [dict(row) for row in validation_rows]
     )
     base_collateral_prepared = _prepare_collateral_pixels(
-        collateral_raw, base_wb_curves, None, None, 0.0
+        collateral_lut_raw, base_wb_curves, None, None, 0.0
     )
-    if base_collateral_prepared.shape[0] > 1400:
-        step = int(math.ceil(base_collateral_prepared.shape[0] / 1400.0))
-        base_collateral_prepared = base_collateral_prepared[::step][:1400]
     base_collateral_lab = (
         _lab_array_from_rgb(base_collateral_prepared)
         if base_collateral_prepared.shape[0]
         else np.empty((0, 3), dtype=np.float64)
     )
+    wb_pixel_probe = None
+    if pixel_probe is not None:
+        wb_pixel_probe = _pixel_probe_rebase(pixel_probe, _prepare_collateral_pixels(
+            pixel_probe["pixels"], base_wb_curves, None, None, 0.0
+        ))
     skin_accuracy_cap = _max_safe_skin_scale(
         base_wb_fit,
         base_wb_validation,
@@ -7861,6 +8341,7 @@ def fit_smooth_match(
         base_collateral_lab,
         base_skin_lut,
         1.50,
+        pixel_probe=wb_pixel_probe,
     )
     if slider_accuracy_mix > 0.0:
         skin_slider_factor = _lerp(1.0, skin_accuracy_cap, slider_accuracy_mix)
@@ -8007,6 +8488,7 @@ def fit_smooth_match(
         tone_transfer,
         minimum_gain,
         tone_safety_states,
+        pixel_probe=pixel_probe,
     )
     tone_mix = float(tone_diag.get("effective_mix", 0.0) or 0.0)
     if tone_curve is not None and tone_mix > 1e-12:
@@ -8119,7 +8601,27 @@ def fit_smooth_match(
     legacy_after = float(_rows_delta_e_identity(legacy_after_rows))
     worst_zone_name, worst_zone_de = _worst_zone_delta_e(final_validation_rows)
 
+    final_pixel_stats = {"available": False, "safe": True, "reason": "no-pixel-samples", "count": 0}
+    if pixel_probe is not None:
+        final_pixels = _prepare_collateral_pixels(
+            pixel_probe["pixels"], wb_curves, final_skin_lut, neutral_lut,
+            neutral_strength, wb_layer_opacity, skin_layer_opacity,
+        )
+        if tone_curve is not None and tone_mix > 1e-12:
+            tone_pixels = _blend_luminosity_array(
+                final_pixels, _apply_curve_set_array(final_pixels, _smooth_tone_curves(tone_curve))
+            )
+            final_pixels = final_pixels + tone_mix * (tone_pixels - final_pixels)
+        final_pixel_stats = _pixel_probe_check(pixel_probe, final_pixels, "skin", protection_bias)
+
     diagnostics = {
+        "lut_geometry_detail": selected_candidate.get("lut_geometry_detail"),
+        "neutral_geometry_detail": (neutral_lut_template or {}).get("neutral_geometry_detail"),
+        "collateral_sampling": "spatial-colour-endpoint-strata",
+        "collateral_sample_count": int(collateral_raw.shape[0]),
+        "collateral_lut_sample_count": int(collateral_lut_raw.shape[0]),
+        "pixel_validation_auto": selected_candidate.get("pixel_validation") or {},
+        "pixel_validation_final": final_pixel_stats,
         "delta_e_before": round(before_original, 3),
         "color_error_before": round(before_color_error, 4),
         "color_error_after": round(color_error_after, 4),
@@ -8273,6 +8775,7 @@ def fit_smooth_match(
         "architecture_candidates": [
             {
                 "name": str(item.get("name") or "candidate"),
+                "pixel_validation": item.get("pixel_validation") or {},
                 "score": round(float(item.get("score", 0.0)), 4),
                 "fit_delta_e": round(float(item.get("fit_delta_e", 0.0)), 4),
                 "validation_delta_e": round(float(item.get("validation_delta_e", 0.0)), 4),
@@ -8598,7 +9101,7 @@ def _aggregate_reference_anchor_items(
         float(anchor.get("count", 0) or 0)
         for anchor in anchors
     ]) * weights) / total)))
-    return {
+    result = {
         "q": float(anchors[0].get("q", 0.0)),
         "r": float(rgb[0]),
         "g": float(rgb[1]),
@@ -8617,6 +9120,19 @@ def _aggregate_reference_anchor_items(
         "mean_lab": [float(value) for value in center],
         "reference_dispersion": float(dispersion),
     }
+
+    if all(anchor.get("pixel_sample") for anchor in anchors):
+        pools = [np.asarray(anchor["pixel_sample"], dtype=np.float64) for anchor in anchors]
+        pixels = np.concatenate(pools, axis=0)
+        masses = np.concatenate([
+            np.full(len(pool), max(1e-9, float(weight)) / len(pool))
+            for pool, weight in zip(pools, weights)
+        ])
+        cdf = np.cumsum(masses)
+        positions = (np.arange(PIXEL_PROBE_SAMPLES) + 0.5) / PIXEL_PROBE_SAMPLES * cdf[-1]
+        indices = np.minimum(len(pixels) - 1, np.searchsorted(cdf, positions))
+        result["pixel_sample"] = pixels[indices].astype(np.uint8).tolist()
+    return result
 
 
 def _aggregate_illumination_items(
@@ -9352,6 +9868,8 @@ def _run_reference_hypothesis(
         protection_bias=protection_bias,
         neutral_protection=neutral_protection,
     )
+    diagnostics["validation_independent_pixels"] = bool(datasets.get("validation_independent_pixels"))
+    diagnostics["validation_sampling"] = datasets.get("validation_sampling", "legacy-shared-measurements")
     candidate = dict(prepared)
     candidate["result"] = result
     candidate["diagnostics"] = diagnostics
@@ -9401,6 +9919,80 @@ def _select_reference_hypothesis(
 
 
 
+# Optional Photoshop measurement. Jobs contain fixed coordinates and small RGB
+# samples only; no source image or correction payload survives in the cache.
+_VERIFICATION_JOBS: Dict[str, Dict[str, Any]] = {}
+
+
+def _prune_verification_jobs() -> None:
+    now = time.monotonic()
+    for token, job in list(_VERIFICATION_JOBS.items()):
+        if now - job["created"] > 600.0:
+            del _VERIFICATION_JOBS[token]
+
+
+def _prepare_render_verification(image, faces, reference, preview_size):
+    rows = []
+    refs = _anchor_map(reference)
+    pooled = _pooled_anchor_map(reference)
+    qweights = dict(zip([round(q, 2) for q in TONE_Q], TONE_WEIGHTS))
+    for face_index, face in enumerate(faces):
+        patch, landmarks = canonical_face_patch(image, face)
+        rgb = cv2.cvtColor(patch, cv2.COLOR_BGR2RGB)
+        mask, zones, _ = _skin_mask_from_patch(rgb, landmarks)
+        for zone, zone_mask in zones.items():
+            positions = np.flatnonzero((mask > 0) & (zone_mask > 0))
+            pixels = rgb.reshape(-1, 3)[positions]
+            for anchor in _anchors_from_pixels(pixels, True, True):
+                q = round(anchor["q"], 2)
+                ref = pooled.get(q) or refs.get((zone, q))
+                if ref is None:
+                    continue
+                indices = positions[np.asarray(anchor.pop("sample_indices"), dtype=int)]
+                indices = indices[np.linspace(0, len(indices)-1, PIXEL_PROBE_SAMPLES).round().astype(int)]
+                rows.append({"zone": zone, "q": q, "target": anchor,
+                             "reference": ref, "weight": ZONE_WEIGHTS.get(zone, 1.0)*qweights.get(q, 1.0),
+                             "face_index": face_index, "positions": indices})
+    probe = _prepare_pixel_probe(rows)
+    if probe is None:
+        raise ApiError("Not enough fixed skin samples for verification.", "INSUFFICIENT_MATCH_DATA")
+    _prune_verification_jobs()
+    while len(_VERIFICATION_JOBS) >= 4:
+        del _VERIFICATION_JOBS[next(iter(_VERIFICATION_JOBS))]
+    token = uuid.uuid4().hex
+    _VERIFICATION_JOBS[token] = {"created": time.monotonic(), "faces": faces,
+        "shape": image.shape, "preview_size": preview_size, "probe": probe}
+    return token
+
+
+def command_verify_result(message):
+    _prune_verification_jobs()
+    job = _VERIFICATION_JOBS.pop(str(message.get("token") or ""), None)
+    if job is None:
+        raise ApiError("Verification expired or already completed.", "VERIFICATION_EXPIRED")
+    image = imread_analysis_unicode(str(message.get("image_path") or ""), job["preview_size"])
+    if image.shape != job["shape"]:
+        raise ApiError("Preview dimensions changed during verification.", "VERIFICATION_SIZE")
+    # Reuse original geometry and pixel coordinates. Never redetect faces,
+    # rebuild the skin mask, or sort the corrected pixels by brightness.
+    patches = [cv2.cvtColor(canonical_face_patch(image, face)[0], cv2.COLOR_BGR2RGB).reshape(-1, 3)
+               for face in job["faces"]]
+    probe = job["probe"]
+    pixels = np.concatenate([patches[row["face_index"]][row["positions"]] for row in probe["rows"]])
+    after = _pixel_probe_summary(probe, pixels)
+    result = {"sample_count": probe["sample_count"]}
+    for name, key in (("colour", "colour_errors"), ("full", "full_errors")):
+        for stage, summary in (("before", probe["summary"]), ("after", after)):
+            value = float(np.average(summary[key], weights=probe["weights"]))
+            if not math.isfinite(value):
+                raise ApiError("Invalid verification measurement.", "VERIFICATION_INVALID")
+            result[name + "_" + stage] = round(value, 4)
+    # Diagnostic only: user settings may intentionally trade reference accuracy
+    # for neutral protection. JPEG/resize differences also preclude a hard veto.
+    result["colour_worsened"] = result["colour_after"] > result["colour_before"] + 0.5
+    return result
+
+
 def command_match(message: Dict[str, Any]) -> Dict[str, Any]:
     image_path = str(message.get("image_path") or "")
     preset_folder = str(message.get("preset_folder") or "")
@@ -9422,9 +10014,12 @@ def command_match(message: Dict[str, Any]) -> Dict[str, Any]:
 
     path, preset = resolve_preset(preset_folder, preset_id, preset_path)
     image = imread_analysis_unicode(image_path, preview_size)
+    verify_result = message.get("verify_result") is True
     target_model = analyze_face(
         image,
         face_selection_mode,
+        independent_validation=True,
+        capture_geometry=verify_result,
     )
     target_quality = evaluate_reference_quality(target_model)
     if bool((target_model.get("quality") or {}).get(
@@ -9510,7 +10105,18 @@ def command_match(message: Dict[str, Any]) -> Dict[str, Any]:
         for item in scored_hypotheses
     ]
 
+    verification_token = None
+    verification_error = None
+    if verify_result:
+        try:
+            verification_token = _prepare_render_verification(
+                image, target_model["_verification_faces"], selected["model"], preview_size)
+        except Exception as exc:
+            verification_error = str(exc)
+
     return {
+        "verification_token": verification_token,
+        "verification_error": verification_error,
         "preset": preset_summary(path, preset),
         "wb_curves": result.get("wb_curves"),
         "wb_opacity": result.get("wb_opacity", 0.0),
@@ -9559,6 +10165,8 @@ def handle_command(command: Dict[str, Any]) -> None:
             result = delete_preset(message)
         elif command_type == "match":
             result = command_match(message)
+        elif command_type == "verify_result":
+            result = command_verify_result(message)
         elif command_type == "shutdown":
             result = {"stopping": True}
             _STOP.set()

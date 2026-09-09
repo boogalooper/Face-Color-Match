@@ -15,6 +15,7 @@
             /faceSelectionMode [(face selection mode) /string]
             /layerName [(layer name) /string]
             /skipNoFace [(skip if no face) /boolean]
+            /verifyResult [(verify rendered result) /boolean]
         >>]
     >>
  >> ]]></terminology>
@@ -36,7 +37,7 @@ function faceColorMatchApplyHistory() {
 (function () {
     var APP = {
             name: "Face Color Match",
-            version: "0.22.9",
+            version: "0.22.14",
             apiFile: "face-color-api",
             apiHost: "127.0.0.1",
             apiPortSend: 42971,
@@ -637,6 +638,7 @@ function faceColorMatchApplyHistory() {
             previewLabel = previewRow.add("statictext", undefined, str.previewSize),
             previewEdit = previewRow.add("edittext", undefined, String(temp.previewSize)),
             skip = pGeneral.add("checkbox", undefined, str.skipNoFace),
+            verify = pGeneral.add("checkbox", undefined, str.verifyResult),
             layerRow = pGeneral.add("group{orientation:'row',alignChildren:['left','center'],spacing:5}"),
             layerLabel = layerRow.add("statictext", undefined, str.layerName),
             layerEdit = layerRow.add("edittext", undefined, temp.layerName),
@@ -655,6 +657,8 @@ function faceColorMatchApplyHistory() {
         ui.setFixedWidth(layerEdit, 220);
 
         skip.value = !!temp.skipNoFace;
+        verify.value = !!temp.verifyResult;
+        verify.helpTip = str.verifyHelp;
 
         folderButton.onClick = function () {
             var baseFolder = new Folder(folderEdit.text),
@@ -675,6 +679,7 @@ function faceColorMatchApplyHistory() {
             temp.presetFolder = normalizeFolderPath(folder);
             temp.previewSize = preview;
             temp.skipNoFace = !!skip.value;
+            temp.verifyResult = !!verify.value;
             temp.layerName = layer || "Face Color Match";
             var previous = cfg.data;
             try {
@@ -713,14 +718,30 @@ function faceColorMatchApplyHistory() {
             throw e;
         }
         if (!result) throw new Error(str.invalidCurveResult);
-        applyMatchResultInHistory(result, layerTitle(result), cfg.data.strength);
+        var group = applyMatchResultInHistory(result, layerTitle(result), cfg.data.strength);
+        if (!cfg.data.verifyResult || !group || Number(cfg.data.strength) <= 0) return;
+        try {
+            if (!result.verification_token) throw new Error(result.verification_error || str.verifyFailed);
+            var measured = (showProgress ? ui.progress : function (_title, fn) { return fn(function () { }); })(str.verifyResult, function (setProgress) {
+                setProgress(str.verifyResult, 20);
+                return withPreview(function (file) {
+                    setProgress(str.verifyResult, 70);
+                    return api.verifyResult(file.fsName, result.verification_token);
+                });
+            });
+            group.name = group.name + " [PS ΔEc " + oneDecimal(measured.colour_before) + "→" + oneDecimal(measured.colour_after) +
+                (measured.colour_worsened ? " !" : "") + "]";
+        } catch (e) {
+            try { group.name = group.name + " [" + str.verifyFailed + "]"; } catch (_) { }
+            throw e;
+        }
     }
 
     function applyMatchResultInHistory(result, groupName, opacity) {
         var doc = app.activeDocument,
-            documentCenter = captureDocumentCenter();
+            documentCenter = captureDocumentCenter(), createdGroup = null;
         faceColorMatchHistoryCallback = function () {
-            return applyMatchResult(result, groupName, opacity);
+            createdGroup = applyMatchResult(result, groupName, opacity);
         };
         try {
             doc.suspendHistory(
@@ -731,6 +752,7 @@ function faceColorMatchApplyHistory() {
             faceColorMatchHistoryCallback = null;
             restoreDocumentCenter(documentCenter);
         }
+        return createdGroup;
     }
 
     function captureDocumentCenter() {
@@ -1033,6 +1055,7 @@ function faceColorMatchApplyHistory() {
             }
 
             try { doc.activeLayer = group; } catch (_) { }
+            return group;
         } catch (e) {
             if (group) try { group.remove(); } catch (_) { }
             throw e;
@@ -1409,6 +1432,7 @@ function faceColorMatchApplyHistory() {
         this.match = function (imagePath, data) {
             return call("match", {
                 image_path: imagePath,
+                verify_result: !!data.verifyResult && Number(data.strength) > 0,
                 preset_folder: data.presetFolder,
                 preset_id: data.selectedPresetId,
                 preview_size: parseInt(data.previewSize, 10) || 1400,
@@ -1420,6 +1444,9 @@ function faceColorMatchApplyHistory() {
             // requested value.  Keep the listener alive on slower CPUs rather
             // than timing out while the local server is still working normally.
             }, 180000);
+        };
+        this.verifyResult = function (imagePath, token) {
+            return call("verify_result", { image_path: imagePath, token: token }, 45000);
         };
         function call(type, message, timeout) {
             var requestId = makeRequestId(), listener = new Socket(), sender = null, answer = null, started = (new Date()).getTime();
@@ -1521,7 +1548,7 @@ function faceColorMatchApplyHistory() {
             if (isNaN(strength)) strength = 100;
 
             return {
-                actionDataVersion: 14,
+                actionDataVersion: 15,
                 selectedPresetId: String(cfg.data.selectedPresetId || ""),
                 strength: Math.round(strength),
                 toneTransfer: Math.max(0, Math.min(100, Math.round(Number(cfg.data.toneTransfer) || 0))),
@@ -1529,6 +1556,7 @@ function faceColorMatchApplyHistory() {
                 neutralProtection: Math.max(0, Math.min(100, Math.round(Number(cfg.data.neutralProtection) || 0))),
                 faceSelectionMode: String(cfg.data.faceSelectionMode || "main"),
                 layerName: String(cfg.data.layerName || "Face Color Match"),
+                verifyResult: !!cfg.data.verifyResult,
                 skipNoFace: !!cfg.data.skipNoFace
             };
         }
@@ -1590,6 +1618,7 @@ function faceColorMatchApplyHistory() {
                 cfg.data.faceSelectionMode = String(values.faceSelectionMode || "main");
             if (values.layerName !== undefined)
                 cfg.data.layerName = String(values.layerName || "Face Color Match");
+            cfg.data.verifyResult = values.verifyResult === undefined ? false : !!values.verifyResult;
             if (values.skipNoFace !== undefined)
                 cfg.data.skipNoFace = !!values.skipNoFace;
         };
@@ -1828,6 +1857,7 @@ function faceColorMatchApplyHistory() {
                 neutralProtection: 0,
                 faceSelectionMode: "main",
                 layerName: "Face Color Match",
+                verifyResult: false,
                 skipNoFace: false
             };
         }
@@ -1882,6 +1912,7 @@ function faceColorMatchApplyHistory() {
             if (d.faceSelectionMode != "central_average")
                 d.faceSelectionMode = "main";
             d.skipNoFace = !!d.skipNoFace;
+            d.verifyResult = !!d.verifyResult;
         }
 
         function settingsFile() {
@@ -1954,6 +1985,9 @@ function faceColorMatchApplyHistory() {
                 progressCreateCurves: "Создание корректирующих слоёв...",
                 presetFolder: "Папка пресетов",
                 previewSize: "Размер анализа, px",
+                verifyResult: "Проверять результат после применения",
+                verifyHelp: "Повторный JPEG-экспорт и измерение цвета в Photoshop. Медленнее; результат измерения — в названии группы.",
+                verifyFailed: "Проверка не выполнена",
                 skipNoFace: "Пропускать изображение, если лицо не найдено",
                 layerName: "Имя слоя",
                 general: "Общие настройки",
@@ -2039,6 +2073,9 @@ function faceColorMatchApplyHistory() {
                 progressCreateCurves: "Creating adjustment layers...",
                 presetFolder: "Preset folder",
                 previewSize: "Analysis size, px",
+                verifyResult: "Verify result after applying",
+                verifyHelp: "Extra JPEG export and colour measurement in Photoshop. Slower; measurement appears in the group name.",
+                verifyFailed: "Not verified",
                 skipNoFace: "Skip image when no face is found",
                 layerName: "Layer name",
                 general: "General settings",
