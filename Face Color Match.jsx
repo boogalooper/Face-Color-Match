@@ -37,7 +37,7 @@ function faceColorMatchApplyHistory() {
 (function () {
     var APP = {
             name: "Face Color Match",
-            version: "0.22.14",
+            version: "0.22.23",
             apiFile: "face-color-api",
             apiHost: "127.0.0.1",
             apiPortSend: 42971,
@@ -637,6 +637,13 @@ function faceColorMatchApplyHistory() {
             previewRow = pGeneral.add("group{orientation:'row',alignChildren:['left','center'],spacing:5}"),
             previewLabel = previewRow.add("statictext", undefined, str.previewSize),
             previewEdit = previewRow.add("edittext", undefined, String(temp.previewSize)),
+            pSeries = pGeneral.add("panel{orientation:'column',alignChildren:['fill','top'],spacing:6,margins:8}"),
+            useSeries = pSeries.add("checkbox", undefined, str.useSeriesConsensus),
+            seriesByFolder = pSeries.add("checkbox", undefined, str.seriesByFolder),
+            seriesStatusRow = pSeries.add("group{orientation:'row',alignChildren:['left','center'],spacing:6}"),
+            seriesStatusLabel = seriesStatusRow.add("statictext", undefined, str.seriesStatus),
+            seriesStatusText = seriesStatusRow.add("statictext", undefined, str.seriesStatusLoading),
+            resetSeries = pSeries.add("button", undefined, str.resetSeries),
             skip = pGeneral.add("checkbox", undefined, str.skipNoFace),
             verify = pGeneral.add("checkbox", undefined, str.verifyResult),
             layerRow = pGeneral.add("group{orientation:'row',alignChildren:['left','center'],spacing:5}"),
@@ -647,6 +654,7 @@ function faceColorMatchApplyHistory() {
             cancel = buttons.add("button", undefined, str.cancel, { name: "cancel" });
 
         pGeneral.text = str.general;
+        pSeries.text = str.seriesPanel;
         var lw = 165;
         ui.setFixedWidth(folderLabel, lw);
         ui.setFixedWidth(previewLabel, lw);
@@ -655,10 +663,63 @@ function faceColorMatchApplyHistory() {
         ui.setFixedWidth(folderButton, 30);
         ui.setFixedWidth(previewEdit, 80);
         ui.setFixedWidth(layerEdit, 220);
+        ui.setFixedWidth(seriesStatusLabel, 110);
+        ui.setFixedWidth(seriesStatusText, 285);
 
+        useSeries.value = temp.useSeriesConsensus !== false;
+        seriesByFolder.value = temp.seriesByFolder !== false;
+        useSeries.helpTip = str.useSeriesConsensusHelp;
+        seriesByFolder.helpTip = str.seriesByFolderHelp;
+        resetSeries.helpTip = str.resetSeriesHelp;
         skip.value = !!temp.skipNoFace;
         verify.value = !!temp.verifyResult;
         verify.helpTip = str.verifyHelp;
+
+        function seriesContextForSettings() {
+            return currentSeriesContext({
+                useSeriesConsensus: !!useSeries.value,
+                seriesByFolder: !!seriesByFolder.value
+            });
+        }
+
+        function refreshSeriesControls() {
+            seriesByFolder.enabled = !!useSeries.value;
+            resetSeries.enabled = !!useSeries.value;
+            if (!useSeries.value) {
+                seriesStatusText.text = str.seriesStatusDisabled;
+                return;
+            }
+            var context = seriesContextForSettings();
+            if (!context.seriesKey || !context.documentKey) {
+                seriesStatusText.text = str.seriesStatusNoPath;
+                resetSeries.enabled = false;
+                return;
+            }
+            try {
+                var status = api.seriesStatus(context, temp.selectedPresetId);
+                var count = Math.max(0, parseInt(status.sample_count, 10) || 0),
+                    mix = Math.round(100 * Math.max(0, Math.min(1, Number(status.mix) || 0)));
+                seriesStatusText.text = count > 0
+                    ? String(str.seriesStatusData).replace("%n", String(count)).replace("%p", String(mix))
+                    : str.seriesStatusEmpty;
+            } catch (_) {
+                seriesStatusText.text = str.seriesStatusUnavailable;
+            }
+        }
+
+        useSeries.onClick = refreshSeriesControls;
+        seriesByFolder.onClick = refreshSeriesControls;
+        resetSeries.onClick = function () {
+            var context = seriesContextForSettings();
+            if (!context.seriesKey || !context.documentKey) return;
+            try {
+                api.resetSeries(context, temp.selectedPresetId);
+                refreshSeriesControls();
+            } catch (e) {
+                alert(errorText(e), APP.name, true);
+            }
+        };
+        refreshSeriesControls();
 
         folderButton.onClick = function () {
             var baseFolder = new Folder(folderEdit.text),
@@ -680,6 +741,8 @@ function faceColorMatchApplyHistory() {
             temp.previewSize = preview;
             temp.skipNoFace = !!skip.value;
             temp.verifyResult = !!verify.value;
+            temp.useSeriesConsensus = !!useSeries.value;
+            temp.seriesByFolder = !!seriesByFolder.value;
             temp.layerName = layer || "Face Color Match";
             var previous = cfg.data;
             try {
@@ -700,15 +763,36 @@ function faceColorMatchApplyHistory() {
     // ---
     // ОСНОВНАЯ ОПЕРАЦИЯ
     // ---
+    function currentSeriesContext(data) {
+        data = data || cfg.data;
+        var out = {
+            enabled: data.useSeriesConsensus !== false,
+            byFolder: data.seriesByFolder !== false,
+            seriesKey: "",
+            documentKey: ""
+        };
+        if (!out.enabled) return out;
+        try {
+            var doc = app.activeDocument, file = doc.fullName;
+            if (file) {
+                out.documentKey = file.fsName;
+                out.seriesKey = out.byFolder
+                    ? normalizeFolderPath(file.parent.fsName)
+                    : "__face_color_match_manual_series__";
+            }
+        } catch (_) { }
+        return out;
+    }
+
     function executeCurrentMatch(showProgress) {
         if (!cfg.data.selectedPresetId) throw new Error(str.noPresetSelected);
-        var result;
+        var result, seriesContext = currentSeriesContext();
         try {
             result = (showProgress ? ui.progress : function (_title, fn) { return fn(function () { }); })(str.progressMatch, function (setProgress) {
                 setProgress(str.progressPreparePreview, 20);
                 return withPreview(function (file) {
                     setProgress(str.progressAnalyzeFace, 45);
-                    var answer = api.match(file.fsName, cfg.data);
+                    var answer = api.match(file.fsName, cfg.data, seriesContext);
                     setProgress(str.progressCreateCurves, 85);
                     return answer;
                 });
@@ -1429,9 +1513,27 @@ function faceColorMatchApplyHistory() {
                 preset_path: presetPath
             }, 10000);
         };
-        this.match = function (imagePath, data) {
+        this.seriesStatus = function (seriesContext, presetId) {
+            seriesContext = seriesContext || { seriesKey: "" };
+            return call("series_status", {
+                series_key: String(seriesContext.seriesKey || ""),
+                preset_id: String(presetId || "")
+            }, 10000);
+        };
+        this.resetSeries = function (seriesContext, presetId) {
+            seriesContext = seriesContext || { seriesKey: "" };
+            return call("series_reset", {
+                series_key: String(seriesContext.seriesKey || ""),
+                preset_id: String(presetId || "")
+            }, 10000);
+        };
+        this.match = function (imagePath, data, seriesContext) {
+            seriesContext = seriesContext || { seriesKey: "", documentKey: "" };
             return call("match", {
                 image_path: imagePath,
+                series_enabled: seriesContext.enabled !== false,
+                series_key: String(seriesContext.seriesKey || ""),
+                series_document_key: String(seriesContext.documentKey || ""),
                 verify_result: !!data.verifyResult && Number(data.strength) > 0,
                 preset_folder: data.presetFolder,
                 preset_id: data.selectedPresetId,
@@ -1808,6 +1910,13 @@ function faceColorMatchApplyHistory() {
                 loaded.neutralProtection = 0;
             if (loaded.toneTransfer === undefined)
                 loaded.toneTransfer = 100;
+            // Series settings are global preferences. They intentionally do not
+            // belong to Action playback data, and older settings files receive
+            // the recommended defaults without invalidating other preferences.
+            if (loaded.useSeriesConsensus === undefined)
+                loaded.useSeriesConsensus = true;
+            if (loaded.seriesByFolder === undefined)
+                loaded.seriesByFolder = true;
 
             if (
                 loaded.presetFolder === undefined ||
@@ -1858,7 +1967,9 @@ function faceColorMatchApplyHistory() {
                 faceSelectionMode: "main",
                 layerName: "Face Color Match",
                 verifyResult: false,
-                skipNoFace: false
+                skipNoFace: false,
+                useSeriesConsensus: true,
+                seriesByFolder: true
             };
         }
 
@@ -1913,6 +2024,8 @@ function faceColorMatchApplyHistory() {
                 d.faceSelectionMode = "main";
             d.skipNoFace = !!d.skipNoFace;
             d.verifyResult = !!d.verifyResult;
+            d.useSeriesConsensus = d.useSeriesConsensus !== false;
+            d.seriesByFolder = d.seriesByFolder !== false;
         }
 
         function settingsFile() {
@@ -1951,8 +2064,8 @@ function faceColorMatchApplyHistory() {
                 deletePresetButton: "Удалить",
                 strengthHelp: "Общая сила применения найденной коррекции. 100% — полный эффект, меньшие значения ослабляют все созданные корректирующие слои как одну группу.",
                 toneTransferHelp: "Сколько тональной составляющей переносить с образца. Цветовая архитектура WB/LUT рассчитывается независимо от этого ползунка. 0% — Tone отсутствует; 1–100% — одна и та же полная Tone Curve с соответствующей прозрачностью, поэтому изменение максимально плавное.",
-                protectionBiasHelp: "Баланс точности и сохранности изображения. 0 = Auto. Reference и семейство цветовой архитектуры выбираются один раз по Auto-якорю и не переключаются при движении ползунка. В сторону «Точность» плавно усиливается только уже выбранный Skin Match до рассчитанного безопасного предела; White Balance не усиливается сверх Auto. В сторону «Защита» White Balance и Skin Match плавно ослабляются. Tone остаётся отдельным этапом.",
-                neutralProtectionHelp: "Защита серых и белых объектов от паразитного оттенка. Neutral Protect больше не участвует в fitting и не может переключить reference или цветовую архитектуру. Ползунок линейно меняет только прозрачность отдельного Color-слоя поверх White Balance и Skin Match.",
+                protectionBiasHelp: "Баланс точности и сохранности изображения. 0 = Auto. Reference и семейство цветовой архитектуры выбираются один раз по Auto-якорю и не переключаются при движении ползунка. В сторону «Точность» плавно усиливается только уже выбранный Skin Match до рассчитанного безопасного предела; White Balance не усиливается сверх Auto. В сторону «Защита» White Balance и Skin Match плавно ослабляются. Tone остаётся отдельным этапом. Автоматическая защита ограничивает потерю насыщенности, чрезмерное усиление цвета и сдвиг оттенка кожи; при большом отличии от эталона перенос становится осторожнее.",
+                neutralProtectionHelp: "Защита серых и белых объектов от паразитного оттенка. Neutral Protect больше не участвует в fitting и не может переключить reference или цветовую архитектуру. Ползунок линейно меняет прозрачность отдельного Color-слоя поверх White Balance и Skin Match в пределах автоматического ограничения, защищающего кожу от обесцвечивания.",
                 historyApplyMatch: "Face Color Match",
                 updatePresetHelp: "Измерить текущий документ: добавить его к усреднённому эталону или полностью заменить эталон",
                 presetNamePrompt: "Имя нового пресета:",
@@ -1991,6 +2104,20 @@ function faceColorMatchApplyHistory() {
                 skipNoFace: "Пропускать изображение, если лицо не найдено",
                 layerName: "Имя слоя",
                 general: "Общие настройки",
+                seriesPanel: "Серия",
+                useSeriesConsensus: "Согласовывать баланс белого внутри серии",
+                useSeriesConsensusHelp: "Накапливать только глобальный WB-сдвиг обработанных файлов и использовать устойчивый consensus для единообразия серии. Данные живут только до перезапуска Python.",
+                seriesByFolder: "Новая папка = новая серия",
+                seriesByFolderHelp: "Включено: каждая папка исходных файлов имеет отдельный consensus. Выключено: серия продолжается между папками до ручного сброса или перезапуска Python.",
+                seriesStatus: "Текущая серия",
+                seriesStatusLoading: "проверка...",
+                seriesStatusDisabled: "отключено",
+                seriesStatusNoPath: "документ не сохранён на диске",
+                seriesStatusEmpty: "пока нет накопленных кадров",
+                seriesStatusUnavailable: "статус недоступен",
+                seriesStatusData: "%n кадров · влияние %p%",
+                resetSeries: "Сбросить текущую серию",
+                resetSeriesHelp: "Удалить накопленный WB-consensus текущей серии из памяти Python. Пресет и настройки не изменяются.",
                 selectPresetFolder: "Выберите папку пресетов",
                 folderRequired: "Укажите папку пресетов.",
                 noPresetSelected: "Не выбран пресет образца.",
@@ -2039,8 +2166,8 @@ function faceColorMatchApplyHistory() {
                 deletePresetButton: "Delete",
                 strengthHelp: "Overall strength of the fitted correction. 100% keeps the full effect; lower values reduce the opacity of the created adjustment group.",
                 toneTransferHelp: "How much reference tonality to transfer. The WB/LUT color architecture is computed independently of this slider. 0% creates no Tone layer; 1–100% uses the same full Tone Curve at the corresponding opacity for maximally smooth adjustment.",
-                protectionBiasHelp: "Accuracy versus image protection. 0 = Auto. Reference and colour-architecture family are selected once from an Auto anchor and never switch while this slider moves. Toward Accuracy only the already selected Skin Match is increased smoothly up to a measured safe cap; White Balance is never amplified beyond Auto. Toward Safety White Balance and Skin Match are attenuated smoothly. Tone remains independent.",
-                neutralProtectionHelp: "Protects gray and white objects from unwanted colour casts. Neutral Protect no longer participates in fitting and cannot switch the reference or colour architecture. The slider linearly controls only the opacity of a separate Color layer above White Balance and Skin Match.",
+                protectionBiasHelp: "Accuracy versus image protection. 0 = Auto. Reference and colour-architecture family are selected once from an Auto anchor and never switch while this slider moves. Toward Accuracy only the already selected Skin Match is increased smoothly up to a measured safe cap; White Balance is never amplified beyond Auto. Toward Safety White Balance and Skin Match are attenuated smoothly. Tone remains independent. Automatic skin protection limits desaturation, oversaturation and hue shifts, with more conservative transfer when the reference differs strongly.",
+                neutralProtectionHelp: "Protects gray and white objects from unwanted colour casts. Neutral Protect no longer participates in fitting and cannot switch the reference or colour architecture. The slider linearly controls a separate Color layer above White Balance and Skin Match, up to an automatic limit that protects skin from desaturation.",
                 historyApplyMatch: "Face Color Match",
                 updatePresetHelp: "Measure the current document: add it to the averaged reference or replace the reference completely",
                 presetNamePrompt: "New preset name:",
@@ -2079,6 +2206,20 @@ function faceColorMatchApplyHistory() {
                 skipNoFace: "Skip image when no face is found",
                 layerName: "Layer name",
                 general: "General settings",
+                seriesPanel: "Series",
+                useSeriesConsensus: "Use white-balance consensus within a series",
+                useSeriesConsensusHelp: "Accumulate only the global WB shift from processed files and use a robust consensus for series consistency. Data lives only until Python restarts.",
+                seriesByFolder: "New folder = new series",
+                seriesByFolderHelp: "On: each source folder has its own consensus. Off: the same series continues across folders until manual reset or Python restart.",
+                seriesStatus: "Current series",
+                seriesStatusLoading: "checking...",
+                seriesStatusDisabled: "disabled",
+                seriesStatusNoPath: "document is not saved on disk",
+                seriesStatusEmpty: "no accumulated frames yet",
+                seriesStatusUnavailable: "status unavailable",
+                seriesStatusData: "%n frames · influence %p%",
+                resetSeries: "Reset current series",
+                resetSeriesHelp: "Remove the current series WB consensus from Python memory. Presets and settings are not changed.",
                 selectPresetFolder: "Select preset folder",
                 folderRequired: "Select a preset folder.",
                 noPresetSelected: "No reference preset is selected.",
