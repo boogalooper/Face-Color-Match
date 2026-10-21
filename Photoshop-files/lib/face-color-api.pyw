@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """Face Color Match local API for Adobe Photoshop.
 
-Single-file Python server. It deliberately uses the system Python installation.
-Supported runtime targets: CPython 3.11 through 3.14 on Windows.
+Single-file Python server for the private Face Color Match runtime.
+The supported runtime is the isolated CPython 3.11 environment installed by install_runtime.bat.
 """
 from __future__ import annotations
 
@@ -12,9 +12,7 @@ import base64
 import hashlib
 import struct
 import os
-import shutil
 import socket
-import subprocess
 import sys
 import tempfile
 import threading
@@ -25,7 +23,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 APP_NAME = "Face Color Match"
-VERSION = "0.22.23"
+VERSION = "0.22.26"
 API_PROTOCOL = 1
 API_HOST = "127.0.0.1"
 API_RECEIVE_PORT = 42971
@@ -33,17 +31,14 @@ API_REPLY_PORT = 42972
 IDLE_TIMEOUT_SECONDS = 30 * 60
 MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 MINIMUM_STAGE_GAIN = 0.1
-MAX_INDIVIDUAL_REFERENCE_HYPOTHESES = 2
-MAX_CLUSTER_REFERENCE_HYPOTHESES = 2
-MAX_INDIVIDUAL_WITH_CLUSTERS = 1
+MAX_FULL_REFERENCE_ALTERNATIVES = 1
 MAX_REFERENCE_CLUSTERS = 3
 MIN_REFERENCE_CLUSTER_WEIGHT = 3
 MIN_REFERENCE_CLUSTER_MEMBERS = 2
 PIXEL_PROBE_SAMPLES = 16
 PIXEL_PROBE_MAX_ROWS = 64
 LUT_COLOR_PROBE_CELLS = 256
-SUPPORTED_PYTHON = {(3, minor) for minor in range(11, 15)}
-SUPPORTED_PYTHON_NAMES = ("3.14", "3.13", "3.12", "3.11")
+SUPPORTED_PYTHON = {(3, 11)}
 _NEUTRAL_PROTECT_LUT_CACHE: Dict[int, Dict[str, Any]] = {}
 
 # Series WB consensus is intentionally ephemeral. It is keyed by the source
@@ -65,12 +60,13 @@ ICC_DEVICE_LINK_SUFFIX_B64 = "Y3VydgAAAAAAAAAoAAAGkA0gE7EaQSDRJ2It8jSDOxNBo0g0Ts
 
 SCRIPT_FILE = Path(__file__).resolve()
 SCRIPT_DIR = SCRIPT_FILE.parent
-MODEL_DIR = SCRIPT_DIR / "models"
+RUNTIME_ROOT = Path(sys.prefix).resolve().parent
+MODEL_DIR = Path(sys.prefix).resolve() / "models"
 YUNET_MODEL = MODEL_DIR / "face_detection_yunet_2023mar.onnx"
 TEMP_DIR = Path(tempfile.gettempdir())
 STARTUP_STATUS_FILE = TEMP_DIR / "face-color-match-startup.json"
-LAUNCH_CONFIG_FILE = TEMP_DIR / "face-color-match-launch.json"
-LOG_FILE = TEMP_DIR / "face-color-match.log"
+LAUNCH_CONFIG_FILE = TEMP_DIR / "face-color-match-launch.json"  # legacy cleanup only
+LOG_FILE = RUNTIME_ROOT / "server.log"
 
 
 def _safe_unlink(path: Path) -> None:
@@ -112,7 +108,6 @@ def cleanup_clean_shutdown_files() -> None:
     for path in (
         STARTUP_STATUS_FILE,
         LAUNCH_CONFIG_FILE,
-        LOG_FILE,
         STARTUP_STATUS_FILE.with_suffix(STARTUP_STATUS_FILE.suffix + ".tmp"),
         LAUNCH_CONFIG_FILE.with_suffix(LAUNCH_CONFIG_FILE.suffix + ".tmp"),
     ):
@@ -168,130 +163,38 @@ def touch_activity() -> None:
         _LAST_ACTIVITY = time.monotonic()
 
 
-def _load_launch_config() -> Dict[str, Any]:
-    try:
-        data = json.loads(LAUNCH_CONFIG_FILE.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
-def _launcher_executable(windowless: bool = True) -> Optional[str]:
-    """Find Python Launcher consistently with install.bat.
-
-    Per-user launcher installations are not guaranteed to place py.exe in the
-    Windows directory, so PATH is checked as well as the traditional system
-    location. pyw.exe is preferred only for the detached API process.
-    """
-    if os.name != "nt":
-        return None
-    windir = Path(os.environ.get("WINDIR", r"C:\Windows"))
-    names = ("pyw.exe", "py.exe") if windowless else ("py.exe",)
-    candidates: List[str] = []
-    for name in names:
-        from_path = shutil.which(name)
-        if from_path:
-            candidates.append(from_path)
-        system_path = windir / name
-        if system_path.exists():
-            candidates.append(str(system_path))
-    for candidate in candidates:
-        if candidate:
-            return candidate
-    return None
-
-
-def _probe_requested_python(version: str, require_modules: bool = False) -> bool:
-    if os.name != "nt":
-        return False
-    launcher = _launcher_executable(False)
-    if not launcher:
-        return False
-    code = "import sys; assert sys.version_info[:2] == tuple(map(int, '" + version + "'.split('.')))"
-    if require_modules:
-        code += "; import cv2,numpy"
-    try:
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        result = subprocess.run(
-            [launcher, f"-{version}", "-c", code],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12,
-            creationflags=creationflags,
-        )
-        return result.returncode == 0
-    except Exception:
-        return False
-
-
-def _spawn_requested_python(version: str) -> bool:
-    launcher = _launcher_executable()
-    if not launcher:
-        return False
-    flag = f"-{version}"
-    try:
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        subprocess.Popen(
-            [launcher, flag, str(SCRIPT_FILE)],
-            cwd=str(SCRIPT_DIR),
-            close_fds=True,
-            creationflags=creationflags,
-        )
-        return True
-    except Exception:
-        log_exception(f"Could not re-launch with Python {version}")
-        return False
-
-
-def bootstrap_python_version() -> None:
-    """Re-launch with the interpreter selected by JSX before importing cv2/numpy."""
-    config = _load_launch_config()
-    preferred = str(config.get("python_version") or "auto").strip().lower()
-    current = f"{sys.version_info.major}.{sys.version_info.minor}"
-    if preferred in set(SUPPORTED_PYTHON_NAMES) and preferred != current:
-        write_startup_status("starting", f"Switching to Python {preferred}")
-        if _probe_requested_python(preferred, False) and _spawn_requested_python(preferred):
-            raise SystemExit(0)
+def _validate_private_runtime() -> None:
+    """Fail clearly if the server was not started from the installed private runtime."""
+    if (sys.version_info.major, sys.version_info.minor) not in SUPPORTED_PYTHON:
         write_startup_status(
             "error",
-            f"Could not start Python {preferred}. Run install.bat and verify the Python Launcher for Windows is installed.",
+            f"Unsupported private Python {sys.version_info.major}.{sys.version_info.minor}. "
+            "Run install_runtime.bat again.",
         )
         raise SystemExit(2)
-    if preferred == "auto" and (sys.version_info.major, sys.version_info.minor) not in SUPPORTED_PYTHON:
-        # Prefer an installed supported interpreter that already has the modules.
-        for require_modules in (True, False):
-            for candidate in SUPPORTED_PYTHON_NAMES:
-                if _probe_requested_python(candidate, require_modules) and _spawn_requested_python(candidate):
-                    write_startup_status("starting", f"Switching to supported Python {candidate}")
-                    raise SystemExit(0)
-        write_startup_status(
-            "error",
-            f"Python {current} is not supported. Install CPython 3.11–3.14 with the Python Launcher for Windows.",
-        )
-        raise SystemExit(2)
+    if os.name == "nt":
+        local = os.environ.get("LOCALAPPDATA", "").strip()
+        expected = (Path(local) / "JazzyScripts" / "FaceColorMatchRuntime" / "venv").resolve() if local else None
+        actual = Path(sys.prefix).resolve()
+        if expected is None or os.path.normcase(str(actual)) != os.path.normcase(str(expected)):
+            write_startup_status(
+                "error",
+                "Face Color Match must run from its private runtime. "
+                "Run install_runtime.bat and start the script from Photoshop.",
+                python_prefix=str(actual),
+            )
+            raise SystemExit(2)
 
 
-if os.environ.get("FCM_SKIP_BOOTSTRAP") != "1":
-    bootstrap_python_version()
+_validate_private_runtime()
 
 try:
     import numpy as np
     import cv2
 except Exception as _import_error:
-    # In Auto mode, try the other supported system Python if it already has dependencies.
-    config = _load_launch_config()
-    preferred = str(config.get("python_version") or "auto").strip().lower()
-    current = (sys.version_info.major, sys.version_info.minor)
-    if os.name == "nt" and preferred == "auto":
-        launcher = _launcher_executable()
-        if launcher:
-            for candidate in SUPPORTED_PYTHON_NAMES:
-                parts = tuple(int(x) for x in candidate.split("."))
-                if parts == current:
-                    continue
-                if _probe_requested_python(candidate, True) and _spawn_requested_python(candidate):
-                    raise SystemExit(0)
     write_startup_status(
         "error",
-        "Required Python modules are missing. Run install.bat before the first launch.\n"
+        "Required private Python modules are missing. Run install_runtime.bat again.\n"
         + str(_import_error),
     )
     raise SystemExit(3)
@@ -3206,6 +3109,7 @@ def _fit_post_color_tone_overlay(
     pixel_probe: Optional[Dict[str, Any]] = None,
     skin_identity_guard: Optional[Dict[str, Any]] = None,
     skin_identity_states: Optional[List[np.ndarray]] = None,
+    skin_identity_allowances: Optional[List[float]] = None,
 ) -> Tuple[
     Optional[List[List[int]]],
     Optional[Dict[str, List[List[int]]]],
@@ -3373,7 +3277,8 @@ def _fit_post_color_tone_overlay(
         if skin_identity_guard is not None and identity_delta is not None:
             if np.max(_skin_identity_severities(
                 skin_identity_guard, identity_before + amount * identity_delta
-            )) > 0.98:
+            ) / np.asarray(skin_identity_allowances if skin_identity_allowances is not None
+                           else np.ones(len(identity_before)))) > 0.98:
                 return False
         if tone_pixel_probe is not None:
             before = tone_pixel_probe["pixels"]
@@ -6889,7 +6794,7 @@ def _max_safe_skin_scale(
     collateral_pixels: np.ndarray,
     collateral_before_lab: np.ndarray,
     lut: Optional[Dict[str, Any]],
-    maximum: float = 1.50,
+    maximum: float = 2.0,
     pixel_probe: Optional[Dict[str, Any]] = None,
 ) -> float:
     """Find one slider-independent Accuracy cap for the selected LUT."""
@@ -6978,7 +6883,7 @@ def _max_safe_skin_scale(
                 if not _pixel_probe_check(pixel_probe, pixel_output, "skin", profile_bias)["safe"]:
                     return False
 
-        if auto_reconstructed_fit is not None and auto_reconstructed_validation is not None:
+        if factor >= 1.0 and auto_reconstructed_fit is not None and auto_reconstructed_validation is not None:
             auto_reconstructed_collateral = _apply_color_lut_array(
                 collateral_pixels, candidate, auto_opacity
             )
@@ -6996,7 +6901,35 @@ def _max_safe_skin_scale(
         detail = _lut_detailed_geometry_stats(candidate, checks)
         return _lut_detailed_geometry_is_safe(detail, -100.0)
 
-    upper = float(max(1.0, maximum))
+    # Statistical Auto guards can have hidden an unsafe full LUT. Accuracy
+    # may release uncertainty, but must not release these export/validation
+    # vetoes. In that case find a checked endpoint below full LUT strength.
+    if not safe(1.0):
+        lo, hi = 0.0, 1.0
+        for _ in range(9):
+            mid = 0.5 * (lo + hi)
+            if safe(mid):
+                lo = mid
+            else:
+                hi = mid
+        return float(lo)
+
+    # Stronger is useful only while the held-out colour fit improves. Choose
+    # a cheap error optimum before costly LUT Jacobian/export checks; otherwise
+    # the Accuracy endpoint can overshoot a nearly correct skin colour.
+    grid = np.linspace(1.0, float(max(1.0, maximum)), 17)
+    losses = []
+    for factor in grid:
+        candidate = _build_accuracy_endpoint_lut(lut, float(factor))
+        fit_after = _rows_after_lut(fit_rows, candidate, 1.0)
+        validation_after = _rows_after_lut(validation_rows, candidate, 1.0)
+        losses.append(_rows_color_error(validation_after or fit_after)
+                      + 0.25 * _rows_color_error(fit_after))
+    best_loss = min(losses)
+    upper = next(float(factor) for factor, loss in zip(grid, losses)
+                 if loss <= best_loss + 0.01)
+    if upper <= 1.0 + 1e-9:
+        return 1.0
     if safe(upper):
         return upper
     lo, hi = 1.0, upper
@@ -8540,17 +8473,26 @@ def _skin_identity_severities(guard: Dict[str, Any], states: np.ndarray) -> np.n
     return np.maximum(np.max(bands, axis=(1, 2)), np.max(zones, axis=(1, 2)))
 
 
-def _skin_guard_states(guard, wb_curves, skin_lut, neutral_lut, accuracy_cap, scale, neutral_cap=1.0, wb_full=None):
-    """Fixed slider scenarios; choosing a cap never depends on current sliders."""
+def _skin_guard_states(guard, wb_curves, skin_lut, neutral_lut, accuracy_cap, scale,
+                       neutral_cap=1.0, wb_full=None, auto_skin_factor=1.0,
+                       allowances=None, protection_bias=None):
+    """Simulate a requested colour amount and neutral endpoints, or a full grid."""
     states = []
     seen = set()
     if wb_curves and wb_full is None:
         wb_full = _apply_white_balance_array(guard["pixels"], wb_curves, 1.0)
-    for bias in np.linspace(-1.0, 1.0, 9):
+    biases = (np.linspace(-1.0, 1.0, 9) if protection_bias is None
+              else [_normalized_percent_bias(protection_bias)])
+    for bias in biases:
         mix = abs(float(bias)) ** 2 * (3.0 - 2.0 * abs(float(bias)))
         wb_amount = scale * (1.0 if bias <= 0 else _lerp(1.0, 0.80, mix))
-        skin_amount = scale * (_lerp(1.0, accuracy_cap, mix) if bias <= 0 else _lerp(1.0, 0.60, mix)) / max(1e-9, accuracy_cap)
-        key = (wb_amount if wb_curves else 0.0, skin_amount if skin_lut is not None else 0.0)
+        skin_amount = scale * (
+            _lerp(auto_skin_factor, accuracy_cap, mix) if bias <= 0
+            else _lerp(auto_skin_factor, min(0.60, auto_skin_factor), mix)
+        ) / max(1e-9, accuracy_cap)
+        allowance = _lerp(1.0, 3.0, mix) if bias < 0 else 1.0
+        key = (wb_amount if wb_curves else 0.0,
+               skin_amount if skin_lut is not None else 0.0, allowance)
         if key in seen:
             continue
         seen.add(key)
@@ -8560,13 +8502,18 @@ def _skin_guard_states(guard, wb_curves, skin_lut, neutral_lut, accuracy_cap, sc
         if skin_lut is not None:
             before_neutral = _apply_color_lut_array(before_neutral, skin_lut, skin_amount)
         states.append(before_neutral)
+        if allowances is not None:
+            allowances.append(allowance)
         if neutral_lut is not None and neutral_cap > 0.0:
             full_neutral = _apply_color_lut_array(before_neutral, neutral_lut, neutral_cap)
             states.extend((0.5 * (before_neutral + full_neutral), full_neutral))
+            if allowances is not None:
+                allowances.extend((allowance, allowance))
     return states
 
 
-def _skin_guard_scale(guard, wb_curves, skin_lut, neutral_lut, accuracy_cap):
+def _skin_guard_scale(guard, wb_curves, skin_lut, neutral_lut, accuracy_cap,
+                      auto_skin_factor=1.0, protection_bias=None):
     if not guard.get("available"):
         return 1.0, {"available": False, "scale": 1.0, "neutral_cap": 1.0}
     # Neutral Protect can itself desaturate pale skin. Give it an independent
@@ -8584,17 +8531,31 @@ def _skin_guard_scale(guard, wb_curves, skin_lut, neutral_lut, accuracy_cap):
                 else:
                     high = mid
             neutral_cap = low
+    # Safety must never regain correction merely because its weaker state
+    # permits a larger guard scale. Bound it by the same Auto scale first.
+    upper_scale = 1.0
+    if protection_bias is not None and protection_bias > 0.0:
+        upper_scale, _ = _skin_guard_scale(
+            guard, wb_curves, skin_lut, neutral_lut, accuracy_cap,
+            auto_skin_factor, protection_bias=0.0,
+        )
     wb_full = _apply_white_balance_array(guard["pixels"], wb_curves, 1.0) if wb_curves else None
     severity_cache = {}
     def severity_at(scale):
         if scale not in severity_cache:
-            states = _skin_guard_states(guard, wb_curves, skin_lut, neutral_lut, accuracy_cap, scale, neutral_cap, wb_full)
-            severity_cache[scale] = float(np.max(_skin_identity_severities(guard, np.asarray(states))))
+            allowances = []
+            states = _skin_guard_states(
+                guard, wb_curves, skin_lut, neutral_lut, accuracy_cap, scale,
+                neutral_cap, wb_full, auto_skin_factor, allowances, protection_bias,
+            )
+            severity_cache[scale] = float(np.max(
+                _skin_identity_severities(guard, np.asarray(states)) / np.asarray(allowances)
+            ))
         return severity_cache[scale]
     # Reserve a little room for interpolation and exported opacity rounding.
     # Stop at the first unsafe interval rather than assuming global monotonicity.
     lo, hi = 0.0, None
-    for value in np.linspace(0.05, 1.0, 20):
+    for value in np.linspace(0.05, 1.0, 20) * upper_scale:
         if severity_at(float(value)) <= 0.92:
             lo = float(value)
         else:
@@ -9798,13 +9759,9 @@ def fit_smooth_match(
         base_collateral_prepared,
         base_collateral_lab,
         base_skin_lut,
-        1.50,
+        2.0,
         pixel_probe=wb_pixel_probe,
     )
-    if slider_accuracy_mix > 0.0:
-        skin_slider_factor = _lerp(1.0, skin_accuracy_cap, slider_accuracy_mix)
-    else:
-        skin_slider_factor = _lerp(1.0, 0.60, slider_safety_mix)
     selected_jackknife = selected_candidate.get("jackknife") or {}
     jackknife_scale = float(np.clip(
         selected_jackknife.get("scale", 1.0), 0.0, 1.0
@@ -9824,14 +9781,16 @@ def fit_smooth_match(
         ),
         0.0, 1.0,
     )) if base_skin_lut is not None else 1.0
-    # All three automatic diagnostics constrain the same Skin Match amount.
-    # Use the strictest cap once instead of multiplying independent-looking
-    # opacities and accidentally over-attenuating the selected correction.
-    # A scale of 1.0 means "no automatic cap", so Accuracy may still use the
-    # measured safe endpoint.  A scale below 1.0 is a real upper bound: user
-    # Safety may reduce it further, but Accuracy cannot override uncertainty.
-    if automatic_skin_guard_scale < 1.0 - 1e-9:
-        skin_slider_factor = min(skin_slider_factor, automatic_skin_guard_scale)
+    # Auto keeps the statistical uncertainty cap. Accuracy explicitly releases
+    # that cap toward the independently validated endpoint; Safety only reduces.
+    auto_skin_factor = min(1.0, automatic_skin_guard_scale, skin_accuracy_cap)
+    safety_skin_factor = min(0.60, auto_skin_factor)
+    accuracy_skin_factor = skin_accuracy_cap
+    skin_slider_factor = (
+        _lerp(auto_skin_factor, accuracy_skin_factor, slider_accuracy_mix)
+        if slider_accuracy_mix > 0.0
+        else _lerp(auto_skin_factor, safety_skin_factor, slider_safety_mix)
+    )
     # Export one invariant Accuracy-endpoint LUT. The slider changes only layer
     # opacity, so no CUBE regeneration/quantization threshold can create a jump.
     # The cap has already been validated on both the full endpoint and the real
@@ -9842,24 +9801,29 @@ def fit_smooth_match(
         if final_skin_lut is not None else 0.0
     )
 
-    # Original-skin protection is independent of the reference-fitting score.
-    # One common cap for WB + Skin preserves the chosen correction direction
-    # and the continuous slider family. Neutral endpoints are included too.
+    # Protect the requested colour state and all Neutral endpoints. Testing a
+    # stronger, unrequested state here used to attenuate Auto; testing Auto
+    # with the same common scale also prevented Accuracy from ever escaping it.
+    # Model/reference selection stays anchored at Auto; only amounts change.
     identity_guard = _prepare_skin_identity_guard(validation_rows or fit_rows)
     identity_neutral = (
         _build_safe_neutral_protect_lut(33)
         if (wb_used or final_skin_lut is not None) else None
     )
     identity_scale, identity_diag = _skin_guard_scale(
-        identity_guard, wb_curves, final_skin_lut, identity_neutral, skin_accuracy_cap
+        identity_guard, wb_curves, final_skin_lut, identity_neutral, skin_accuracy_cap,
+        auto_skin_factor, protection_bias=protection_bias,
     )
     wb_layer_opacity *= identity_scale
     skin_layer_opacity *= identity_scale
     wb_slider_factor *= identity_scale
     skin_slider_factor *= identity_scale
+    identity_allowances: List[float] = []
     identity_states = _skin_guard_states(
         identity_guard, wb_curves, final_skin_lut, identity_neutral,
         skin_accuracy_cap, identity_scale, identity_diag["neutral_cap"],
+        auto_skin_factor=auto_skin_factor, allowances=identity_allowances,
+        protection_bias=protection_bias,
     ) if identity_guard.get("available") else []
 
     # Rebuild the actual Photoshop colour stack. All three colour stages are
@@ -9925,73 +9889,22 @@ def fit_smooth_match(
     # The anchor uses the selected Auto WB/Skin architecture at its Auto amount
     # and no Neutral Protect. All user-facing colour sliders then change only
     # their own layer opacity while Tone keeps one invariant curve/safety cap.
-    tone_anchor_fit_rows = _rows_after_pipeline(
-        fit_rows,
-        base_wb_curves,
-        base_skin_lut,
-        None,
-        0.0,
-        identity_scale,
-        automatic_skin_guard_scale * identity_scale,
-    )
-    tone_anchor_validation_rows = _rows_after_pipeline(
-        validation_rows,
-        base_wb_curves,
-        base_skin_lut,
-        None,
-        0.0,
-        identity_scale,
-        automatic_skin_guard_scale * identity_scale,
-    )
+    # Tone is fitted after the actual requested colour state. Its own slider
+    # still changes only the opacity of one curve, independently of colour
+    # architecture selection. Include both neutral endpoints for validation.
+    tone_anchor_fit_rows = selected_skin_fit
+    tone_anchor_validation_rows = selected_skin_validation
     tone_safety_states: List[np.ndarray] = []
     if collateral_raw.shape[0] > 0:
-        if automatic_skin_guard_scale < 1.0 - 1e-9:
-            auto_skin_factor = automatic_skin_guard_scale
-            safety_skin_factor = min(0.60, automatic_skin_guard_scale)
-            accuracy_skin_factor = automatic_skin_guard_scale
-        else:
-            auto_skin_factor = 1.0
-            safety_skin_factor = 0.60
-            accuracy_skin_factor = skin_accuracy_cap
-        auto_skin_opacity = float(
-            auto_skin_factor / max(1.0, skin_accuracy_cap)
-            if final_skin_lut is not None else 0.0
-        )
-        safety_skin_opacity = float(
-            safety_skin_factor / max(1.0, skin_accuracy_cap)
-            if final_skin_lut is not None else 0.0
-        )
-        accuracy_skin_opacity = float(
-            accuracy_skin_factor / max(1.0, skin_accuracy_cap)
-            if final_skin_lut is not None else 0.0
-        )
-        endpoint_specs = (
-            (1.0, accuracy_skin_opacity),
-            (0.80, safety_skin_opacity),
-            (1.0, auto_skin_opacity),
-        )
-        for endpoint_wb_opacity, endpoint_skin_opacity in endpoint_specs:
-            endpoint_wb_opacity *= identity_scale
-            endpoint_skin_opacity *= identity_scale
+        tone_safety_states.append(_prepare_collateral_pixels(
+            collateral_raw, wb_curves, final_skin_lut, None, 0.0,
+            wb_layer_opacity, skin_layer_opacity,
+        ))
+        if neutral_lut_template is not None:
             tone_safety_states.append(_prepare_collateral_pixels(
-                collateral_raw,
-                base_wb_curves,
-                final_skin_lut,
-                None,
-                0.0,
-                endpoint_wb_opacity,
-                endpoint_skin_opacity,
+                collateral_raw, wb_curves, final_skin_lut, neutral_lut_template,
+                identity_diag["neutral_cap"], wb_layer_opacity, skin_layer_opacity,
             ))
-            if neutral_lut_template is not None:
-                tone_safety_states.append(_prepare_collateral_pixels(
-                    collateral_raw,
-                    base_wb_curves,
-                    final_skin_lut,
-                    neutral_lut_template,
-                    identity_diag["neutral_cap"],
-                    endpoint_wb_opacity,
-                    endpoint_skin_opacity,
-                ))
 
     tone_curve, tone_curves, _, _, tone_diag = _fit_post_color_tone_overlay(
         tone_anchor_fit_rows,
@@ -10000,9 +9913,9 @@ def fit_smooth_match(
         base_wb_curves,
         None,
         0.0,
-        base_skin_lut,
-        identity_scale,
-        identity_scale,
+        final_skin_lut,
+        wb_layer_opacity,
+        skin_layer_opacity,
         validation_rows,
         tone_transfer,
         minimum_gain,
@@ -10010,6 +9923,7 @@ def fit_smooth_match(
         pixel_probe=pixel_probe,
         skin_identity_guard=identity_guard,
         skin_identity_states=identity_states,
+        skin_identity_allowances=identity_allowances,
     )
     tone_mix = float(tone_diag.get("effective_mix", 0.0) or 0.0)
     if tone_curve is not None and tone_mix > 1e-12:
@@ -10138,7 +10052,11 @@ def fit_smooth_match(
             identity_final_pixels, _apply_curve_set_array(identity_final_pixels, _smooth_tone_curves(tone_curve))
         )
         identity_final_pixels += tone_mix * (identity_toned - identity_final_pixels)
-    identity_diag["final"] = _skin_identity_check(identity_guard, identity_final_pixels)
+    identity_final_guard = dict(identity_guard)
+    if identity_guard.get("available"):
+        identity_final_guard["limits"] = identity_guard["limits"] * _lerp(1.0, 3.0, slider_accuracy_mix)
+    identity_diag["accuracy_allowance"] = _lerp(1.0, 3.0, slider_accuracy_mix)
+    identity_diag["final"] = _skin_identity_check(identity_final_guard, identity_final_pixels)
 
     diagnostics = {
         "skin_identity_guard": identity_diag,
@@ -10399,11 +10317,7 @@ def fit_smooth_match(
         "slider_wb_factor": round(float(wb_slider_factor), 4),
         "slider_skin_factor": round(float(skin_slider_factor), 4),
         "slider_skin_accuracy_cap": round(float(skin_accuracy_cap), 4),
-        "slider_skin_effective_cap": round(float(
-            automatic_skin_guard_scale
-            if automatic_skin_guard_scale < 1.0 - 1e-9
-            else skin_accuracy_cap
-        ), 4),
+        "slider_skin_effective_cap": round(float(skin_accuracy_cap * identity_scale), 4),
         "wb_used": bool(wb_curves),
         "wb_source": str(wb_raw.get("source") or "reference-relative-pooled"),
         "wb_guard_scale": round(float(wb_raw.get("wb_guard_scale", 1.0) or 0.0), 4),
@@ -11698,7 +11612,8 @@ def _reference_hypotheses_for_match(
 
     The aggregate remains the default/stability baseline.  Individual stored
     references are allowed to win only after a cheap preselection and then a
-    complete run through the same architecture/safety selector.
+    complete run through the same architecture/safety selector. Only one
+    challenger proceeds to that expensive stage.
     """
     aggregate = _reference_model_for_match(preset)
     hypotheses: List[Dict[str, Any]] = [{
@@ -11752,6 +11667,58 @@ def _pose_gap_degrees(
     ))
 
 
+def _quick_reference_correction_error(datasets: Dict[str, Any]) -> float:
+    """Rank achievable colour agreement; never export this approximate fit."""
+    fit_rows = datasets["fit_rows"]
+    validation_rows = datasets["validation_rows"]
+    if len(fit_rows) < 6 or not validation_rows:
+        return float("inf")
+
+    def arrays(rows):
+        rgb = np.asarray([_anchor_rgb(row["target"]) for row in rows])
+        lab = _lab_array_from_rgb(rgb)
+        # A bias plus weak lightness/chroma dependence describes broad casts
+        # while avoiding a high-dimensional fit to a handful of skin anchors.
+        basis = np.column_stack((np.ones(len(rows)),
+                                 (lab[:, 0] - 60.0) / 30.0,
+                                 np.linalg.norm(lab[:, 1:], axis=1) / 30.0))
+        ref = np.asarray([_reference_lab_from_anchor(row["reference"]) for row in rows])
+        return rgb, lab, basis, ref
+
+    _, lab, basis, ref = arrays(fit_rows)
+    weights = np.sqrt(np.asarray([max(1e-4, float(row.get("weight", 1.0)))
+                                  for row in fit_rows]))
+    x = basis * weights[:, None]
+    y = (ref[:, 1:] - lab[:, 1:]) * weights[:, None]
+    coefficients = np.linalg.solve(x.T @ x + np.diag([0.08, 2.0, 2.0]), x.T @ y)
+    rgb, lab, basis, _ = arrays(validation_rows)
+    adjusted = lab.copy()
+    adjusted[:, 1:] += np.clip(basis @ coefficients, -24.0, 24.0)
+    output = _blend_color_array(rgb, _rgb_array_from_lab(adjusted))
+    rows = []
+    for row, pixel in zip(validation_rows, output):
+        item = dict(row)
+        item["target"] = dict(row["target"], **dict(zip(("r", "g", "b"), map(float, pixel))))
+        rows.append(item)
+    # Penalize large predicted moves slightly: a cheap fit must not win just
+    # because it can erase more of the difference in a synthetic skin sample.
+    movement = float(np.mean(np.linalg.norm(basis @ coefficients, axis=1)))
+    return float(_rows_color_error(rows) + 0.035 * movement)
+
+
+def _shortlist_reference_hypotheses(prepared: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    aggregate = next((item for item in prepared if item.get("kind") == "aggregate"), None)
+    if aggregate is None:
+        raise ApiError("The aggregated reference could not be matched to this face.",
+                       "INSUFFICIENT_MATCH_DATA")
+    alternatives = sorted(
+        (item for item in prepared if item is not aggregate),
+        key=lambda item: (float(item["pre_score"]),
+                          0 if item.get("kind") == "cluster" else 1),
+    )
+    return [aggregate] + alternatives[:MAX_FULL_REFERENCE_ALTERNATIVES]
+
+
 def _prepare_reference_hypothesis(
     target_model: Dict[str, Any],
     hypothesis: Dict[str, Any],
@@ -11779,8 +11746,9 @@ def _prepare_reference_hypothesis(
         pose_gap = _pose_gap_degrees(target_model, reference_model)
         consensus_distance = float(hypothesis.get("consensus_distance", 0.0) or 0.0)
         consensus_penalty = 0.025 * max(0.0, consensus_distance - 4.0)
+        quick_error = _quick_reference_correction_error(datasets)
         pre_score = float(
-            initial_match_error
+            quick_error
             + 0.90 * (1.0 - compatibility)
             + 0.10 * len(issues)
             + 0.0035 * min(50.0, pose_gap)
@@ -11790,6 +11758,7 @@ def _prepare_reference_hypothesis(
         prepared.update({
             "datasets": datasets,
             "pre_score": pre_score,
+            "quick_corrected_error": quick_error,
             "initial_delta_e": initial_de,
             "initial_match_error": initial_match_error,
             "domain_compatibility": compatibility,
@@ -12107,21 +12076,10 @@ def command_match(message: Dict[str, Any]) -> Dict[str, Any]:
         # state is retained so re-enabling is reversible; Reset is explicit.
         series_wb_prior = _compute_series_wb_consensus([])
 
-    # The aggregate always competes. Robust reference clusters are preferred
-    # over single-source hypotheses because they preserve population-specific
-    # skin colour without overfitting one photograph. Keep the expensive full
-    # optimizer bounded: with clusters we run at most two cluster candidates
-    # plus one individual; without clusters the established two-individual
-    # fallback remains unchanged.
-    clusters = sorted(
-        [item for item in prepared if item.get("kind") == "cluster"],
-        key=lambda item: float(item.get("pre_score", float("inf"))),
-    )[:MAX_CLUSTER_REFERENCE_HYPOTHESES]
-    individuals = sorted(
-        [item for item in prepared if item.get("kind") in ("individual", "stored-group")],
-        key=lambda item: float(item.get("pre_score", float("inf"))),
-    )[:(MAX_INDIVIDUAL_WITH_CLUSTERS if clusters else MAX_INDIVIDUAL_REFERENCE_HYPOTHESES)]
-    finalists = [aggregate_prepared] + clusters + individuals
+    # Full architecture fitting is bounded independently of preset size.
+    # Approximate held-out colour correction chooses one challenger; the
+    # aggregate remains the stability baseline in the full safety selector.
+    finalists = _shortlist_reference_hypotheses(prepared)
     completed: List[Dict[str, Any]] = []
     for hypothesis in finalists:
         try:
@@ -12148,6 +12106,9 @@ def command_match(message: Dict[str, Any]) -> Dict[str, Any]:
     diagnostics["reference_hypothesis_label"] = str(selected.get("label") or "aggregate")
     diagnostics["reference_hypothesis_index"] = int(selected.get("index", -1))
     diagnostics["reference_hypothesis_count"] = int(len(completed))
+    diagnostics["reference_preselection"] = "regularized-colour-holdout"
+    diagnostics["reference_hypothesis_prepared"] = int(len(prepared))
+    diagnostics["reference_hypothesis_full_limit"] = 1 + MAX_FULL_REFERENCE_ALTERNATIVES
     diagnostics["reference_hypothesis_available"] = int(len(hypotheses))
     cluster_hypotheses = [item for item in hypotheses if item.get("kind") == "cluster"]
     diagnostics["reference_cluster_available"] = int(len(cluster_hypotheses))
@@ -12289,7 +12250,7 @@ def start_server() -> None:
     if (sys.version_info.major, sys.version_info.minor) not in SUPPORTED_PYTHON:
         write_startup_status(
             "error",
-            f"Unsupported Python {sys.version_info.major}.{sys.version_info.minor}. Install CPython 3.11–3.14.",
+            f"Unsupported private Python {sys.version_info.major}.{sys.version_info.minor}. Run install_runtime.bat again.",
         )
         return
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -12371,7 +12332,30 @@ def start_server() -> None:
         cleanup_clean_shutdown_files()
 
 
+def run_self_test() -> int:
+    """Installer self-test: imports, runtime placement and YuNet model."""
+    if sys.version_info[:3] != (3, 11, 16):
+        print(f"Unexpected Python: {sys.version.split()[0]}")
+        return 2
+    if not YUNET_MODEL.is_file() or YUNET_MODEL.stat().st_size <= 100000:
+        print(f"Missing YuNet model: {YUNET_MODEL}")
+        return 3
+    detector = _get_yunet_detector()
+    if detector is None:
+        print(f"YuNet initialization failed: {YUNET_MODEL}")
+        return 4
+    print(
+        "OK | Python", sys.version.split()[0],
+        "| OpenCV", cv2.__version__,
+        "| NumPy", np.__version__,
+        "| YuNet", YUNET_MODEL,
+    )
+    return 0
+
+
 if __name__ == "__main__":
+    if "--self-test" in sys.argv:
+        raise SystemExit(run_self_test())
     try:
         start_server()
     except Exception:

@@ -37,7 +37,7 @@ function faceColorMatchApplyHistory() {
 (function () {
     var APP = {
             name: "Face Color Match",
-            version: "0.22.23",
+            version: "0.22.26",
             apiFile: "face-color-api",
             apiHost: "127.0.0.1",
             apiPortSend: 42971,
@@ -1368,23 +1368,62 @@ function faceColorMatchApplyHistory() {
     // ---
     function BridgeApi() {
         var self = this;
+        function runtimeFiles() {
+            var local = $.getenv("LOCALAPPDATA");
+            if (!local) throw new Error("LOCALAPPDATA is unavailable.");
+            var root = local + "/JazzyScripts/FaceColorMatchRuntime";
+            return {
+                root: root,
+                python: new File(root + "/venv/Scripts/pythonw.exe"),
+                launcher: new File(root + "/launcher.vbs"),
+                marker: new File(root + "/runtime_version.txt"),
+                model: new File(root + "/venv/models/face_detection_yunet_2023mar.onnx")
+            };
+        }
+        function runtimeReady() {
+            var r = runtimeFiles();
+            return r.python.exists && r.launcher.exists && r.marker.exists && r.model.exists;
+        }
+        function findInstaller() {
+            var folder = (new File($.fileName)).parent,
+                direct = new File(folder.fsName + "/install_runtime.bat"),
+                parent = new File(folder.parent.fsName + "/install_runtime.bat");
+            if (direct.exists) return direct;
+            if (parent.exists) return parent;
+            return null;
+        }
+        function ensureRuntime() {
+            if (runtimeReady()) return;
+            var installer = findInstaller();
+            if (!installer) throw new Error(str.runtimeInstallRequired);
+            if (!installer.execute()) throw new Error(str.runtimeInstallLaunchFailed);
+            var w = new Window("palette", str.runtimeInstallWaitTitle),
+                label = w.add("statictext", undefined, str.runtimeInstallWait),
+                cancel = w.add("button", undefined, str.runtimeInstallWaitClose),
+                stopped = false, start = (new Date()).getTime();
+            cancel.onClick = function () { stopped = true; };
+            w.onClose = function () { stopped = true; };
+            w.show();
+            try {
+                while (!runtimeReady()) {
+                    w.update();
+                    if (stopped || (new Date()).getTime() - start > 30 * 60 * 1000)
+                        throw new Error(str.runtimeInstallIncomplete);
+                    $.sleep(100);
+                }
+            } finally {
+                try { w.close(); } catch (_) { }
+            }
+        }
         this.initialize = function () {
-            var runningInfo = null,
-                restartOldServer = false;
+            var runningInfo = null, restartOldServer = false;
 
             if (checkConnection(APP.apiHost, APP.apiPortSend)) {
-                try {
-                    runningInfo = self.ping();
-                } catch (e) {
-                    throw new Error(
-                        str.apiPortBusy + " " + APP.apiPortSend +
-                        "\n" + errorText(e)
-                    );
+                try { runningInfo = self.ping(); }
+                catch (e) {
+                    throw new Error(str.apiPortBusy + " " + APP.apiPortSend + "\n" + errorText(e));
                 }
-                if (
-                    runningInfo &&
-                    String(runningInfo.version || "") == String(APP.version)
-                ) {
+                if (runningInfo && String(runningInfo.version || "") == String(APP.version)) {
                     validatePing(runningInfo);
                     clearBridgeTempFiles();
                     return;
@@ -1392,91 +1431,65 @@ function faceColorMatchApplyHistory() {
                 restartOldServer = true;
             }
 
-            // A server start can take a few seconds on the first Python/OpenCV
-            // import. Show progress even during silent Action playback so
-            // Photoshop never looks frozen while the local API is starting.
-            return ui.progress(
-                str.progressStartServer,
-                function (setProgress) {
-                    var stopDeadline, startTime, deadline, last, elapsed, value,
-                        pythonFile;
+            return ui.progress(str.progressStartServer, function (setProgress) {
+                var stopDeadline, startTime, deadline, last, elapsed, value, pythonFile, runtime,
+                    stopTimeout = 15000, shutdownError = "";
+                // Resolve the installed replacement before stopping a working server.
+                setProgress(str.progressPrepareServer, 4);
+                pythonFile = findPythonModule();
+                if (!pythonFile) throw new Error(str.pythonMissing);
+                ensureRuntime();
+                runtime = runtimeFiles();
 
-                    if (restartOldServer) {
-                        setProgress(str.progressRestartServer, 8);
-                        try { self.shutdown(); } catch (_) { }
-
-                        stopDeadline = (new Date()).getTime() + 5000;
-                        while (
-                            (new Date()).getTime() < stopDeadline &&
-                            checkConnection(APP.apiHost, APP.apiPortSend)
-                        ) {
-                            elapsed = 5000 - (stopDeadline - (new Date()).getTime());
-                            value = 8 + Math.min(12, Math.round(elapsed / 5000 * 12));
-                            setProgress(str.progressRestartServer, value);
-                            $.sleep(80);
-                        }
+                if (restartOldServer) {
+                    setProgress(str.progressRestartServer, 8);
+                    try { self.shutdown(); }
+                    catch (e) { shutdownError = errorText(e); }
+                    stopDeadline = (new Date()).getTime() + stopTimeout;
+                    while ((new Date()).getTime() < stopDeadline && checkConnection(APP.apiHost, APP.apiPortSend)) {
+                        elapsed = stopTimeout - (stopDeadline - (new Date()).getTime());
+                        value = 8 + Math.min(12, Math.round(elapsed / stopTimeout * 12));
+                        setProgress(str.progressRestartServer, value);
+                        $.sleep(80);
                     }
+                    // Never launch a second process while the old listener is alive.
+                    if (checkConnection(APP.apiHost, APP.apiPortSend))
+                        throw new Error(str.serverStopFailed +
+                            (shutdownError ? "\n\n" + shutdownError : ""));
+                }
 
-                    setProgress(str.progressPrepareServer, 22);
-                    writeLaunchConfig();
-                    clearStartupStatus();
+                setProgress(str.progressPrepareServer, 22);
+                clearStartupStatus();
+                $.setenv("FACE_COLOR_MATCH_SERVER", pythonFile.fsName);
 
-                    pythonFile = findPythonModule();
-                    if (!pythonFile) throw new Error(str.pythonMissing);
+                setProgress(str.progressLaunchPython, 30);
+                if (!runtime.launcher.execute())
+                    throw new Error(str.runtimeLaunchFailed + "\n" + runtime.root);
 
-                    setProgress(str.progressLaunchPython, 30);
-                    if (pythonFile.execute() === false)
-                        throw new Error(
-                            str.pythonStartFailed + "\n" + pythonFile.fsName
-                        );
-
-                    startTime = (new Date()).getTime();
-                    deadline = startTime + 45000;
-                    last = null;
-
-                    while ((new Date()).getTime() < deadline) {
-                        if (checkConnection(APP.apiHost, APP.apiPortSend)) {
-                            setProgress(str.progressCheckServer, 96);
-                            validatePing(self.ping());
-                            clearBridgeTempFiles();
-                            setProgress(str.progressServerReady, 100);
-                            $.sleep(80);
-                            return;
-                        }
-
-                        last = readStartupStatus();
-                        if (last && last.status == "error")
-                            throw new Error(
-                                last.message +
-                                (last.log_file
-                                    ? "\n\n" + str.logFile + ":\n" + last.log_file
-                                    : "")
-                            );
-
-                        elapsed = (new Date()).getTime() - startTime;
-                        value = 32 + Math.min(
-                            61,
-                            Math.round(elapsed / 45000 * 61)
-                        );
-
-                        if (last && last.status == "starting")
-                            setProgress(str.progressLoadPython, value);
-                        else
-                            setProgress(str.progressWaitServer, value);
-
-                        $.sleep(100);
+                startTime = (new Date()).getTime();
+                deadline = startTime + 45000;
+                last = null;
+                while ((new Date()).getTime() < deadline) {
+                    if (checkConnection(APP.apiHost, APP.apiPortSend)) {
+                        setProgress(str.progressCheckServer, 96);
+                        validatePing(self.ping());
+                        clearBridgeTempFiles();
+                        setProgress(str.progressServerReady, 100);
+                        $.sleep(80);
+                        return;
                     }
-
                     last = readStartupStatus();
-                    throw new Error(
-                        str.pythonTimeout +
-                        (last && last.message
-                            ? "\n\n" + last.message
-                            : "")
-                    );
-                },
-                true
-            );
+                    if (last && last.status == "error")
+                        throw new Error(last.message + (last.log_file ? "\n\n" + str.logFile + ":\n" + last.log_file : ""));
+                    elapsed = (new Date()).getTime() - startTime;
+                    value = 32 + Math.min(61, Math.round(elapsed / 45000 * 61));
+                    if (last && last.status == "starting") setProgress(str.progressLoadPython, value);
+                    else setProgress(str.progressWaitServer, value);
+                    $.sleep(100);
+                }
+                last = readStartupStatus();
+                throw new Error(str.pythonTimeout + (last && last.message ? "\n\n" + last.message : ""));
+            }, true);
         };
         this.ping = function () { return call("ping", {}, 6000); };
         this.shutdown = function () { return call("shutdown", {}, 4000); };
@@ -1585,11 +1598,8 @@ function faceColorMatchApplyHistory() {
             if (!info || Number(info.protocol) != APP.apiProtocol) throw new Error(str.protocolMismatch);
             if (String(info.version || "") != String(APP.version)) throw new Error(str.serverVersionMismatch + " " + String(info.version || "?") + " / " + APP.version);
             var py = String(info.python || ""),
-                match = py.match(/^3\.(11|12|13|14)\./);
+                match = py.match(/^3\.11\./);
             if (!match) throw new Error(str.unsupportedPython + " " + py);
-        }
-        function writeLaunchConfig() {
-            writeTextFile(new File(Folder.temp.fsName + "/" + APP.launchFile), jsonStringify({ python_version: "auto", time: (new Date()).getTime() }));
         }
         function clearStartupStatus() {
             var f = new File(Folder.temp.fsName + "/" + APP.startupFile);
@@ -2064,7 +2074,7 @@ function faceColorMatchApplyHistory() {
                 deletePresetButton: "Удалить",
                 strengthHelp: "Общая сила применения найденной коррекции. 100% — полный эффект, меньшие значения ослабляют все созданные корректирующие слои как одну группу.",
                 toneTransferHelp: "Сколько тональной составляющей переносить с образца. Цветовая архитектура WB/LUT рассчитывается независимо от этого ползунка. 0% — Tone отсутствует; 1–100% — одна и та же полная Tone Curve с соответствующей прозрачностью, поэтому изменение максимально плавное.",
-                protectionBiasHelp: "Баланс точности и сохранности изображения. 0 = Auto. Reference и семейство цветовой архитектуры выбираются один раз по Auto-якорю и не переключаются при движении ползунка. В сторону «Точность» плавно усиливается только уже выбранный Skin Match до рассчитанного безопасного предела; White Balance не усиливается сверх Auto. В сторону «Защита» White Balance и Skin Match плавно ослабляются. Tone остаётся отдельным этапом. Автоматическая защита ограничивает потерю насыщенности, чрезмерное усиление цвета и сдвиг оттенка кожи; при большом отличии от эталона перенос становится осторожнее.",
+                protectionBiasHelp: "Баланс точности и сохранности изображения. 0 = Auto. Reference и семейство цветовой архитектуры выбираются один раз по Auto-якорю и не переключаются при движении ползунка. В сторону «Точность» плавно снимается ограничение Auto по неуверенности и усиливается выбранный Skin Match до отдельно проверенного предела. Допускаются более заметные изменения оттенка и насыщенности кожи. White Balance не превышает исходный рассчитанный объём; общая защитная коррекция силы может ослаблять его в Auto сильнее. В сторону «Защита» White Balance и Skin Match ослабляются. Tone рассчитывается после выбранной цветовой коррекции. Проверки контрольных пикселей, посторонних цветов и плавности LUT сохраняются.",
                 neutralProtectionHelp: "Защита серых и белых объектов от паразитного оттенка. Neutral Protect больше не участвует в fitting и не может переключить reference или цветовую архитектуру. Ползунок линейно меняет прозрачность отдельного Color-слоя поверх White Balance и Skin Match в пределах автоматического ограничения, защищающего кожу от обесцвечивания.",
                 historyApplyMatch: "Face Color Match",
                 updatePresetHelp: "Измерить текущий документ: добавить его к усреднённому эталону или полностью заменить эталон",
@@ -2122,7 +2132,14 @@ function faceColorMatchApplyHistory() {
                 folderRequired: "Укажите папку пресетов.",
                 noPresetSelected: "Не выбран пресет образца.",
                 invalidCurveResult: "Python вернул некорректный результат.",
-                pythonMissing: "Не найден face-color-api.pyw/.py рядом со скриптом или в подпапке lib.",
+                pythonMissing: "Не найден face-color-api.pyw рядом со скриптом или в подпапке lib.",
+                runtimeInstallRequired: "Не установлено автономное окружение Face Color Match. Запустите install_runtime.bat из архива скрипта.",
+                runtimeInstallLaunchFailed: "Не удалось запустить install_runtime.bat. Запустите его вручную из архива Face Color Match.",
+                runtimeInstallWait: "Завершите установку в открывшемся окне.",
+                runtimeInstallWaitTitle: "Face Color Match — установка Python",
+                runtimeInstallWaitClose: "Закрыть ожидание",
+                runtimeInstallIncomplete: "Установка окружения не завершена. Завершите install_runtime.bat и запустите скрипт снова.",
+                runtimeLaunchFailed: "Не удалось запустить автономный Python Face Color Match.",
                 pythonStartFailed: "Не удалось запустить Python-сервер.",
                 pythonTimeout: "Python-сервер не запустился за отведённое время.",
                 pythonConnection: "Нет соединения с локальным Python API.",
@@ -2132,6 +2149,7 @@ function faceColorMatchApplyHistory() {
                 apiError: "Ошибка Python API.",
                 protocolMismatch: "Версия протокола Python API не совпадает с JSX.",
                 serverVersionMismatch: "Версия Python-сервера не совпадает с JSX:",
+                serverStopFailed: "Старый сервер Face Color Match не завершился за 15 секунд. Новый сервер не запущен, поскольку порт ещё занят. Повторите запуск после завершения текущего расчёта.",
                 unsupportedPython: "Python API запущен в неподдерживаемой версии Python:",
                 logFile: "Лог",
                 settingsWriteError: "Не удалось создать папку настроек.",
@@ -2166,7 +2184,7 @@ function faceColorMatchApplyHistory() {
                 deletePresetButton: "Delete",
                 strengthHelp: "Overall strength of the fitted correction. 100% keeps the full effect; lower values reduce the opacity of the created adjustment group.",
                 toneTransferHelp: "How much reference tonality to transfer. The WB/LUT color architecture is computed independently of this slider. 0% creates no Tone layer; 1–100% uses the same full Tone Curve at the corresponding opacity for maximally smooth adjustment.",
-                protectionBiasHelp: "Accuracy versus image protection. 0 = Auto. Reference and colour-architecture family are selected once from an Auto anchor and never switch while this slider moves. Toward Accuracy only the already selected Skin Match is increased smoothly up to a measured safe cap; White Balance is never amplified beyond Auto. Toward Safety White Balance and Skin Match are attenuated smoothly. Tone remains independent. Automatic skin protection limits desaturation, oversaturation and hue shifts, with more conservative transfer when the reference differs strongly.",
+                protectionBiasHelp: "Accuracy versus image protection. 0 = Auto. Reference and colour-architecture family are selected once from an Auto anchor and never switch while this slider moves. Toward Accuracy the Auto uncertainty cap is released smoothly and the selected Skin Match can reach a separately validated endpoint. Larger skin hue and saturation changes are allowed. White Balance stays within its originally fitted amount; the shared skin guard may attenuate it more strongly at Auto. Toward Safety WB and Skin Match are attenuated. Tone is fitted after the requested colour correction. Held-out pixel, collateral colour and LUT geometry checks remain active.",
                 neutralProtectionHelp: "Protects gray and white objects from unwanted colour casts. Neutral Protect no longer participates in fitting and cannot switch the reference or colour architecture. The slider linearly controls a separate Color layer above White Balance and Skin Match, up to an automatic limit that protects skin from desaturation.",
                 historyApplyMatch: "Face Color Match",
                 updatePresetHelp: "Measure the current document: add it to the averaged reference or replace the reference completely",
@@ -2224,7 +2242,14 @@ function faceColorMatchApplyHistory() {
                 folderRequired: "Select a preset folder.",
                 noPresetSelected: "No reference preset is selected.",
                 invalidCurveResult: "Python returned an invalid result.",
-                pythonMissing: "face-color-api.pyw/.py was not found next to the script or in the lib subfolder.",
+                pythonMissing: "face-color-api.pyw was not found next to the script or in the lib subfolder.",
+                runtimeInstallRequired: "The private Face Color Match runtime is not installed. Run install_runtime.bat from the script package.",
+                runtimeInstallLaunchFailed: "Could not start install_runtime.bat. Run it manually from the Face Color Match package.",
+                runtimeInstallWait: "Finish the installation in the opened window.",
+                runtimeInstallWaitTitle: "Face Color Match — Python installation",
+                runtimeInstallWaitClose: "Stop waiting",
+                runtimeInstallIncomplete: "Runtime installation is not complete. Finish install_runtime.bat and run the script again.",
+                runtimeLaunchFailed: "Could not start the private Face Color Match Python runtime.",
                 pythonStartFailed: "Could not start the Python server.",
                 pythonTimeout: "The Python server did not start in time.",
                 pythonConnection: "Could not connect to the local Python API.",
@@ -2234,6 +2259,7 @@ function faceColorMatchApplyHistory() {
                 apiError: "Python API error.",
                 protocolMismatch: "Python API protocol does not match JSX.",
                 serverVersionMismatch: "Python server version does not match JSX:",
+                serverStopFailed: "The old Face Color Match server did not stop within 15 seconds. The new server was not started because the port is still occupied. Try again after the current calculation finishes.",
                 unsupportedPython: "Python API is running under an unsupported Python version:",
                 logFile: "Log",
                 settingsWriteError: "Could not create the settings folder.",
