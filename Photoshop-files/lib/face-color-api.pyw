@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 APP_NAME = "Face Color Match"
-VERSION = "0.22.26"
+VERSION = "0.22.30"
 API_PROTOCOL = 1
 API_HOST = "127.0.0.1"
 API_RECEIVE_PORT = 42971
@@ -36,6 +36,7 @@ MAX_REFERENCE_CLUSTERS = 3
 MIN_REFERENCE_CLUSTER_WEIGHT = 3
 MIN_REFERENCE_CLUSTER_MEMBERS = 2
 PIXEL_PROBE_SAMPLES = 16
+VERIFICATION_SAMPLES = 48
 PIXEL_PROBE_MAX_ROWS = 64
 LUT_COLOR_PROBE_CELLS = 256
 SUPPORTED_PYTHON = {(3, 11)}
@@ -1151,7 +1152,7 @@ def _semantic_illumination_summary_from_pixels(
 
 
 def _anchors_from_pixels(
-    pixels: np.ndarray, retain_samples: bool = False, retain_indices: bool = False,
+    pixels: np.ndarray, retain_samples: bool = False, retain_indices: bool = False, all_sample_indices: bool = False,
 ) -> List[Dict[str, Any]]:
     if pixels.shape[0] < 25:
         return []
@@ -1203,7 +1204,7 @@ def _anchors_from_pixels(
             indices = np.linspace(0, len(sample) - 1, min(PIXEL_PROBE_SAMPLES, len(sample))).round().astype(int)
             result[-1]["pixel_sample"] = sample[indices].astype(np.uint8).tolist()
             if retain_indices:
-                result[-1]["sample_indices"] = order[lo + indices].tolist()
+                result[-1]["sample_indices"] = order[lo:hi].tolist() if all_sample_indices else order[lo + indices].tolist()
     return result
 
 
@@ -5670,6 +5671,84 @@ def _build_manifold_validation_rows(
     return rows
 
 
+def _build_zone_distribution_map(target, reference):
+    """Freeze same-zone transport between compact robust colour distributions.
+
+    Anchors summarize tonal windows, not individual histogram bins. Their mass
+    is therefore the represented quantile interval, never the pixel count.
+    Centered Lab features remove the overall cast/exposure from correspondence
+    search; the original reference colours remain the correction objective.
+    """
+    if not (_semantic_geometry_trusted(target) and _semantic_geometry_trusted(reference)):
+        return {}
+    mapping = {}
+    for zone in ZONE_DEFS:
+        ta = {q: a for (z, q), a in _anchor_map(target).items() if z == zone}
+        ra = {q: a for (z, q), a in _anchor_map(reference).items() if z == zone}
+        qs = sorted(set(ta).intersection(ra))
+        if len(qs) < 6 or qs[-1] - qs[0] < 0.55:
+            continue
+        tl = _lab_array_from_rgb(np.asarray([_anchor_rgb(ta[q]) for q in qs]))
+        rl = np.asarray([_reference_lab_from_anchor(ra[q]) for q in qs])
+        if not (np.all(np.isfinite(tl)) and np.all(np.isfinite(rl))):
+            continue
+        q = np.asarray(qs)
+        edges = np.r_[0.0, (q[:-1] + q[1:]) / 2.0, 1.0]
+        mass = np.diff(edges)
+        tc = tl - np.median(tl, axis=0)
+        rc = rl - np.median(rl, axis=0)
+        # Identical shapes (including a uniform Lab cast) keep exact pairs.
+        if float(np.max(np.linalg.norm(tc - rc, axis=1))) < 0.75:
+            plan = np.diag(mass)
+        else:
+            shift = np.abs(q[:, None] - q[None, :])
+            delta = tc[:, None, :] - rc[None, :, :]
+            scale_l = max(8.0, float(np.ptp(tl[:, 0]) + np.ptp(rl[:, 0])) / 2.0)
+            cost = (2.0 * (delta[:, :, 0] / scale_l) ** 2
+                    + 0.65 * np.sum((delta[:, :, 1:] / 6.0) ** 2, axis=2)
+                    + 0.55 * (shift / 0.10) ** 2)
+            plan = _sinkhorn_masked_transport(cost, shift <= 0.20 + 1e-9,
+                                             mass, mass, 0.12)
+            if plan is None:
+                continue
+            bary_q = plan @ q / np.maximum(plan.sum(axis=1), 1e-12)
+            # Reject ambiguous/inverted matches instead of sorting away errors.
+            if (np.any(np.diff(bary_q) < -1e-6)
+                    or _transport_crossing_fraction(plan) > 0.12):
+                continue
+        for i, tq in enumerate(qs):
+            weights = plan[i] / max(float(plan[i].sum()), 1e-12)
+            lab = weights @ rl
+            rgb = _rgb_array_from_lab(lab.reshape(1, 3))[0]
+            ref = dict(ra[tq])
+            ref.update(dict(zip(('r', 'g', 'b'), map(float, rgb))))
+            ref.update(mean_lab=lab.tolist(),
+                       y=float(np.dot(rgb, [0.2126, 0.7152, 0.0722])),
+                       distribution_reference_q=float(weights @ q),
+                       spread=float(sum(weights[j] * float(ra[rq].get('spread', 1.0))
+                                        for j, rq in enumerate(qs))))
+            # Dispersion in a multi-photo reference remains a reliability cost.
+            ref['reference_dispersion'] = float(sum(
+                weights[j] * float(ra[rq].get('reference_dispersion', 0.0))
+                for j, rq in enumerate(qs)))
+            mapping[(zone, tq)] = ref
+    if len({z for z, q in mapping}) < 3:
+        return {}
+    return mapping
+
+
+def _zone_distribution_rows(model, mapping):
+    rows = []
+    qweights = dict(zip([round(q, 2) for q in TONE_Q], TONE_WEIGHTS))
+    for (zone, q), anchor in _anchor_map(model).items():
+        ref = mapping.get((zone, q))
+        if ref is not None:
+            rows.append({'zone': zone, 'q': q, 'target': anchor, 'reference': ref,
+                         'weight': ZONE_WEIGHTS.get(zone, 1.0) * qweights.get(q, 0.8)
+                                   * _correspondence_stability(anchor, ref)})
+    return rows
+
+
 def build_match_datasets(
     target: Dict[str, Any],
     reference: Dict[str, Any],
@@ -5695,6 +5774,23 @@ def build_match_datasets(
         if getattr(exc, "code", None) != "INSUFFICIENT_MATCH_DATA":
             raise
         legacy_rows = []
+
+    distribution_map = _build_zone_distribution_map(target, reference)
+    distribution_fit = _zone_distribution_rows(target, distribution_map)
+    distribution_control = _zone_distribution_rows(validation_target, distribution_map)
+    if (len(distribution_fit) >= 18 and len(distribution_control) >= 18
+            and len({row['zone'] for row in distribution_control}) >= 3):
+        return {
+            "fit_rows": distribution_fit,
+            "validation_rows": distribution_control,
+            "legacy_zone_rows": legacy_rows,
+            "illumination_rows": illumination_rows,
+            "semantic_residual_groups": semantic_residual_groups,
+            "mode": "zone-colour-distributions",
+            "distribution_map": distribution_map,
+            "validation_independent_pixels": independent,
+            "validation_sampling": sampling,
+        }
 
     if len(fit_rows) >= 6 and len(validation_rows) >= 6:
         return {
@@ -8296,7 +8392,7 @@ def _residual_promotion_evidence(
 
 def _pixel_probe_summary(probe: Dict[str, Any], pixels: np.ndarray) -> Dict[str, Any]:
     """Re-measure fixed groups after transforming their actual RGB samples."""
-    groups = np.asarray(pixels, dtype=np.float64).reshape(-1, PIXEL_PROBE_SAMPLES, 3)
+    groups = np.asarray(pixels, dtype=np.float64).reshape(-1, probe.get("samples_per_row", PIXEL_PROBE_SAMPLES), 3)
     medians = np.median(groups, axis=1)
     labs = _lab_array_from_rgb(groups.reshape(-1, 3)).reshape(groups.shape)
     lab_centers = np.median(labs, axis=1)
@@ -8311,8 +8407,8 @@ def _pixel_probe_summary(probe: Dict[str, Any], pixels: np.ndarray) -> Dict[str,
     return {"median_rgb": medians, "spread": spread, "colour_errors": colour_errors, "full_errors": full_errors}
 
 
-def _prepare_pixel_probe(rows: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """Prepare at most 1024 pixel evaluations; no samples are used for fitting."""
+def _prepare_pixel_probe(rows: List[Dict[str, Any]], samples_per_row=PIXEL_PROBE_SAMPLES) -> Optional[Dict[str, Any]]:
+    """Prepare fixed-size groups; base fitting retains its original 16 samples."""
     chosen = []
     samples = []
     counts = []
@@ -8323,10 +8419,10 @@ def _prepare_pixel_probe(rows: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]
         arr = np.asarray(raw, dtype=np.float64)
         if arr.ndim != 2 or arr.shape[1] != 3 or not np.all(np.isfinite(arr)):
             continue
-        indices = np.linspace(0, len(arr) - 1, PIXEL_PROBE_SAMPLES).round().astype(int)
+        indices = np.linspace(0, len(arr) - 1, samples_per_row).round().astype(int)
         samples.append(np.clip(arr[indices], 0.0, 255.0))
         chosen.append(row)
-        counts.append(min(len(arr), PIXEL_PROBE_SAMPLES))
+        counts.append(min(len(arr), samples_per_row))
     if len(chosen) < 6:
         return None
     if len(chosen) > PIXEL_PROBE_MAX_ROWS:
@@ -8334,7 +8430,7 @@ def _prepare_pixel_probe(rows: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]
         chosen = [chosen[i] for i in indices]
         samples = [samples[i] for i in indices]
         counts = [counts[i] for i in indices]
-    probe = {"rows": chosen, "pixels": np.asarray(samples).reshape(-1, 3), "sample_count": int(sum(counts))}
+    probe = {"samples_per_row": samples_per_row, "rows": chosen, "pixels": np.asarray(samples).reshape(-1, 3), "sample_count": int(sum(counts))}
     probe["reference_labs"] = np.asarray([_reference_lab_from_anchor(row["reference"]) for row in chosen])
     probe["weights"] = np.asarray([max(1e-4, float(row.get("weight", 1.0))) for row in chosen])
     probe["cheek_masks"] = [np.asarray([row.get("zone") == zone for row in chosen]) for zone in ("left_cheek", "right_cheek")]
@@ -11856,6 +11952,8 @@ def _run_reference_hypothesis(
         series_wb_prior=series_wb_prior,
         defer_export=True,
     )
+    diagnostics["distribution_matching"] = bool(datasets.get("distribution_map"))
+    diagnostics["distribution_zones"] = len({z for z, q in datasets.get("distribution_map", {})})
     diagnostics["validation_independent_pixels"] = bool(datasets.get("validation_independent_pixels"))
     diagnostics["validation_sampling"] = datasets.get("validation_sampling", "legacy-shared-measurements")
     candidate = dict(prepared)
@@ -11917,8 +12015,9 @@ def _select_reference_hypothesis(
 
 
 
-# Optional Photoshop measurement. Jobs contain fixed coordinates and small RGB
-# samples only; no source image or correction payload survives in the cache.
+# Optional closed-loop Photoshop verification. Retain fixed coordinates and
+# small RGB samples, never a full preview. At most one residual is proposed;
+# its actual render must pass the same controls before JSX keeps the layer.
 _VERIFICATION_JOBS: Dict[str, Dict[str, Any]] = {}
 
 
@@ -11926,10 +12025,54 @@ def _prune_verification_jobs() -> None:
     now = time.monotonic()
     for token, job in list(_VERIFICATION_JOBS.items()):
         if now - job["created"] > 600.0:
-            del _VERIFICATION_JOBS[token]
+            _discard_verification_job(token)
 
 
-def _prepare_render_verification(image, faces, reference, preview_size):
+def _discard_verification_job(token):
+    job = _VERIFICATION_JOBS.pop(token, None)
+    if job is not None:
+        _cleanup_match_result_assets({"skin_lut": job.get("refinement")})
+    return job is not None
+
+
+def command_finish_verification(message):
+    return {"released": _discard_verification_job(str(message.get("token") or ""))}
+
+
+def _verification_sample_positions(rgb, positions):
+    """Reject local chroma outliers, then spread unique samples over the zone.
+
+    Called separately for each original tonal window. Selection is frozen before
+    correction, so later exports cannot improve scores by dropping bad pixels.
+    """
+    positions = np.unique(positions)
+    if len(positions) < 8:
+        return positions
+    pixels = rgb.reshape(-1, 3)[positions]
+    ab = _lab_array_from_rgb(pixels)[:, 1:]
+    distance = np.linalg.norm(ab - np.median(ab, axis=0), axis=1)
+    center = np.median(distance)
+    mad = np.median(np.abs(distance - center))
+    keep = distance <= max(6.0, center + 3.5 * 1.4826 * mad)
+    if np.count_nonzero(keep) < 8:
+        return np.empty(0, dtype=int)
+    positions = positions[keep]
+    if len(positions) <= VERIFICATION_SAMPLES:
+        return positions
+    # Deterministic farthest-point sampling avoids dense adjacent selections.
+    width = rgb.shape[1]
+    xy = np.column_stack((positions % width, positions // width)).astype(float)
+    chosen = [int(np.argmin(np.sum((xy - np.median(xy, axis=0)) ** 2, axis=1)))]
+    distances = np.full(len(xy), np.inf)
+    for _ in range(VERIFICATION_SAMPLES - 1):
+        distances = np.minimum(distances, np.sum((xy - xy[chosen[-1]]) ** 2, axis=1))
+        distances[chosen] = -1
+        chosen.append(int(np.argmax(distances)))
+    return positions[chosen]
+
+
+def _prepare_render_verification(image, faces, reference, preview_size, protection_bias=0.0,
+                                 distribution_map=None):
     rows = []
     refs = _anchor_map(reference)
     pooled = _pooled_anchor_map(reference)
@@ -11941,42 +12084,53 @@ def _prepare_render_verification(image, faces, reference, preview_size):
         for zone, zone_mask in zones.items():
             positions = np.flatnonzero((mask > 0) & (zone_mask > 0))
             pixels = rgb.reshape(-1, 3)[positions]
-            for anchor in _anchors_from_pixels(pixels, True, True):
+            for anchor in _anchors_from_pixels(pixels, True, True, all_sample_indices=True):
                 q = round(anchor["q"], 2)
-                ref = pooled.get(q) or refs.get((zone, q))
+                ref = (distribution_map.get((zone, q)) if distribution_map
+                       else pooled.get(q) or refs.get((zone, q)))
                 if ref is None:
                     continue
                 indices = positions[np.asarray(anchor.pop("sample_indices"), dtype=int)]
-                indices = indices[np.linspace(0, len(indices)-1, PIXEL_PROBE_SAMPLES).round().astype(int)]
+                indices = _verification_sample_positions(rgb, indices)
+                if len(indices) < 8:
+                    continue
+                unique_count = len(indices)
+                indices = indices[np.linspace(0, len(indices)-1, VERIFICATION_SAMPLES).round().astype(int)]
+                anchor["pixel_sample"] = rgb.reshape(-1, 3)[indices].tolist()
                 rows.append({"zone": zone, "q": q, "target": anchor,
                              "reference": ref, "weight": ZONE_WEIGHTS.get(zone, 1.0)*qweights.get(q, 1.0),
-                             "face_index": face_index, "positions": indices})
-    probe = _prepare_pixel_probe(rows)
+                             "face_index": face_index, "positions": indices, "unique_count": unique_count})
+    probe = _prepare_pixel_probe(rows, VERIFICATION_SAMPLES)
     if probe is None:
         raise ApiError("Not enough fixed skin samples for verification.", "INSUFFICIENT_MATCH_DATA")
+    probe["sample_count"] = sum(row["unique_count"] for row in probe["rows"])
     _prune_verification_jobs()
     while len(_VERIFICATION_JOBS) >= 4:
-        del _VERIFICATION_JOBS[next(iter(_VERIFICATION_JOBS))]
+        _discard_verification_job(next(iter(_VERIFICATION_JOBS)))
+    # Fixed background locations make predicted and rendered spill checks
+    # comparable. Exclude every detected/selected face from this sample.
+    h, w = image.shape[:2]
+    positions = np.linspace(0, h * w - 1, min(8192, h * w)).astype(int)
+    yy, xx = positions // w, positions % w
+    outside = np.ones(len(positions), dtype=bool)
+    for face in faces:
+        x, y, fw, fh = map(float, face["bbox"])
+        outside &= ~((xx >= x) & (xx < x + fw) & (yy >= y) & (yy < y + fh))
+    positions = positions[outside]
+    pixels = cv2.cvtColor(image, cv2.COLOR_BGR2RGB).reshape(-1, 3)[positions]
+    positions = positions[_collateral_sample_indices(pixels, 1400)]
+    guard = _prepare_skin_identity_guard(probe["rows"])
+    if guard.get("available"):
+        guard["limits"] = guard["limits"] * _lerp(1.0, 3.0, _accuracy_profile_mix(protection_bias))
     token = uuid.uuid4().hex
     _VERIFICATION_JOBS[token] = {"created": time.monotonic(), "faces": faces,
-        "shape": image.shape, "preview_size": preview_size, "probe": probe}
+        "shape": image.shape, "preview_size": preview_size, "probe": probe,
+        "collateral_positions": positions, "identity_guard": guard,
+        "protection_bias": float(protection_bias), "stage": "baseline"}
     return token
 
 
-def command_verify_result(message):
-    _prune_verification_jobs()
-    job = _VERIFICATION_JOBS.pop(str(message.get("token") or ""), None)
-    if job is None:
-        raise ApiError("Verification expired or already completed.", "VERIFICATION_EXPIRED")
-    image = imread_analysis_unicode(str(message.get("image_path") or ""), job["preview_size"])
-    if image.shape != job["shape"]:
-        raise ApiError("Preview dimensions changed during verification.", "VERIFICATION_SIZE")
-    # Reuse original geometry and pixel coordinates. Never redetect faces,
-    # rebuild the skin mask, or sort the corrected pixels by brightness.
-    patches = [cv2.cvtColor(canonical_face_patch(image, face)[0], cv2.COLOR_BGR2RGB).reshape(-1, 3)
-               for face in job["faces"]]
-    probe = job["probe"]
-    pixels = np.concatenate([patches[row["face_index"]][row["positions"]] for row in probe["rows"]])
+def _verification_measurement(probe, pixels):
     after = _pixel_probe_summary(probe, pixels)
     result = {"sample_count": probe["sample_count"]}
     for name, key in (("colour", "colour_errors"), ("full", "full_errors")):
@@ -11985,10 +12139,165 @@ def command_verify_result(message):
             if not math.isfinite(value):
                 raise ApiError("Invalid verification measurement.", "VERIFICATION_INVALID")
             result[name + "_" + stage] = round(value, 4)
-    # Diagnostic only: user settings may intentionally trade reference accuracy
-    # for neutral protection. JPEG/resize differences also preclude a hard veto.
     result["colour_worsened"] = result["colour_after"] > result["colour_before"] + 0.5
-    return result
+    return result, after
+
+
+def _verification_fit_and_holdout(probe, pixels):
+    """Disjoint spatial sets, consistent even where measurement zones overlap."""
+    fit_rows, control_rows, control_indices = [], [], []
+    sample_size = probe.get("samples_per_row", PIXEL_PROBE_SAMPLES)
+    groups = np.asarray(pixels).reshape(-1, probe.get("samples_per_row", PIXEL_PROBE_SAMPLES), 3)
+    for i, (row, group) in enumerate(zip(probe["rows"], groups)):
+        positions = np.asarray(row["positions"])
+        # Padding is only a storage detail: partition unique physical points.
+        _, unique_indices = np.unique(positions, return_index=True)
+        positions = positions[unique_indices]
+        hashed = ((positions.astype(np.uint64) + int(row["face_index"]) * 65537) * 2654435761) >> 16
+        fit_indices = unique_indices[np.flatnonzero((hashed & 1) == 0)]
+        control_indices_local = unique_indices[np.flatnonzero((hashed & 1) != 0)]
+        if min(len(fit_indices), len(control_indices_local)) < 4:
+            continue
+        repeated_control = control_indices_local[
+            np.linspace(0, len(control_indices_local) - 1, sample_size).round().astype(int)]
+        for chosen, destination in ((fit_indices, fit_rows), (repeated_control, control_rows)):
+            sample = group[chosen]
+            target = dict(row["target"])
+            target.update(dict(zip(("r", "g", "b"), map(float, np.median(sample, axis=0)))))
+            target.pop("mean_lab", None)
+            target["pixel_sample"] = sample.tolist()
+            item = dict(row, target=target)
+            destination.append(item)
+        control_indices.extend((i * sample_size + repeated_control).tolist())
+    control = _prepare_pixel_probe(control_rows, sample_size)
+    return fit_rows, control, np.asarray(control_indices, dtype=int)
+
+
+def _verification_candidate_is_better(job, pixels, collateral):
+    """Identical gates for a predicted residual and its actual Photoshop render."""
+    probe = job["probe"]
+    before = job["baseline_summary"]
+    after = _pixel_probe_summary(probe, pixels)
+    safe, stats = _pixel_probe_error_check(
+        probe, before["colour_errors"], after["colour_errors"], (0.0, 0.65, 0.12, 0.12)
+    )
+    gain_floor = max(0.10, min(0.25, 0.015 * stats["before"]))
+    if not safe or stats["gain"] < gain_floor:
+        return False, stats
+    if float(np.average(after["full_errors"] - before["full_errors"], weights=probe["weights"])) > 0.05:
+        return False, stats
+    # A gain on one face must not mask deterioration on another selected face.
+    face_ids = np.asarray([row["face_index"] for row in probe["rows"]])
+    for face_id in np.unique(face_ids):
+        mask = face_ids == face_id
+        if float(np.average(after["colour_errors"][mask] - before["colour_errors"][mask],
+                            weights=probe["weights"][mask])) > 0.12:
+            return False, stats
+    control = job["holdout_probe"]
+    if control is None:
+        return False, stats
+    control_after = _pixel_probe_summary(control, pixels[job["holdout_indices"]])
+    control_safe, control_stats = _pixel_probe_error_check(
+        control, control["summary"]["colour_errors"], control_after["colour_errors"],
+        (0.0, 0.65, 0.12, 0.12),
+    )
+    if not control_safe or control_stats["gain"] < 0.08:
+        return False, stats
+    baseline_probe = _pixel_probe_rebase(probe, job["baseline_pixels"])
+    if not _pixel_probe_check(baseline_probe, pixels, "skin", 0.0, summary=after)["safe"]:
+        return False, stats
+    guard = job["identity_guard"]
+    original_severity = _skin_identity_check(guard, job["baseline_pixels"])["severity"]
+    if _skin_identity_check(guard, pixels)["severity"] > max(1.0, original_severity) + 0.015:
+        return False, stats
+    before_collateral = job["baseline_collateral"]
+    if len(before_collateral):
+        if not _global_stage_pixel_safety(before_collateral, collateral)["safe"]:
+            return False, stats
+        lab0 = _lab_array_from_rgb(before_collateral)
+        lab1 = _lab_array_from_rgb(collateral)
+        movement = np.linalg.norm(lab1 - lab0, axis=1)
+        # This is a local final polish, not another global colour match.
+        if float(np.percentile(movement, 99)) > 2.6 or float(np.max(movement)) > 5.0:
+            return False, stats
+    return True, stats
+
+
+def _propose_render_refinement(job, pixels, collateral):
+    rows, control, indices = _verification_fit_and_holdout(job["probe"], pixels)
+    job["holdout_probe"], job["holdout_indices"] = control, indices
+    if len(rows) < 6 or control is None:
+        return None
+    lut = _build_residual_refinement_lut(rows)
+    if lut is None:
+        return None
+    bias = job["protection_bias"]
+    maximum = _lerp(0.55, 1.0, _accuracy_profile_mix(bias))
+    if bias > 0:
+        maximum *= _lerp(1.0, 0.40, _normalized_percent_bias(bias))
+    best = None
+    # Bake each trial amount into the LUT so geometry checks and exported
+    # opacity refer to the same payload. All computation stays on small arrays.
+    for amount in np.linspace(maximum / 4.0, maximum, 4):
+        candidate = _build_accuracy_endpoint_lut(lut, float(amount))
+        output = _apply_color_lut_array(pixels, candidate, 1.0)
+        collateral_output = _apply_color_lut_array(collateral, candidate, 1.0)
+        safe, stats = _verification_candidate_is_better(job, output, collateral_output)
+        if not safe:
+            continue
+        if not _lut_geometry_is_safe(_lut_geometry_stats(candidate, 1.0), 0.0):
+            continue
+        if best is None or stats["after"] < best[0] - 0.02:
+            best = (stats["after"], candidate, float(amount))
+    if best is None:
+        return None
+    _, candidate, amount = best
+    detail = _lut_detailed_geometry_stats(candidate, [(1.0, 0.0)])
+    if not _lut_detailed_geometry_is_safe(detail, 0.0):
+        return None
+    info = {"_pending_lut": candidate, "opacity": 100.0, "amount": amount,
+            "profile_grid": int(candidate["size"])}
+    _export_match_result_assets({"skin_lut": info})
+    return info
+
+
+def command_verify_result(message):
+    _prune_verification_jobs()
+    token = str(message.get("token") or "")
+    job = _VERIFICATION_JOBS.get(token)
+    if job is None:
+        raise ApiError("Verification expired or already completed.", "VERIFICATION_EXPIRED")
+    try:
+        image = imread_analysis_unicode(str(message.get("image_path") or ""), job["preview_size"])
+        if image.shape != job["shape"]:
+            raise ApiError("Preview dimensions changed during verification.", "VERIFICATION_SIZE")
+        patches = [cv2.cvtColor(canonical_face_patch(image, face)[0], cv2.COLOR_BGR2RGB).reshape(-1, 3)
+                   for face in job["faces"]]
+        probe = job["probe"]
+        pixels = np.concatenate([patches[row["face_index"]][row["positions"]] for row in probe["rows"]])
+        collateral = cv2.cvtColor(image, cv2.COLOR_BGR2RGB).reshape(-1, 3)[job["collateral_positions"]]
+        result, summary = _verification_measurement(probe, pixels)
+        if job["stage"] == "baseline":
+            job.update(baseline_pixels=pixels, baseline_collateral=collateral,
+                       baseline_result=result, baseline_summary=summary)
+            info = _propose_render_refinement(job, pixels, collateral)
+            if info is None:
+                _discard_verification_job(token)
+                return dict(result, refinement=None, refined=False)
+            job["stage"] = "candidate"
+            job["refinement"] = info
+            return dict(result, refinement=info, refined=False)
+        accepted, stats = _verification_candidate_is_better(job, pixels, collateral)
+        # Return measurements of the state that JSX must keep. The original
+        # measured correction is the rollback target, never a prediction.
+        chosen = result if accepted else job["baseline_result"]
+        response = dict(chosen, accepted=bool(accepted), refined=bool(accepted),
+                        refinement_gain=round(float(stats["gain"]), 4), refinement=None)
+        _discard_verification_job(token)
+        return response
+    except Exception:
+        _discard_verification_job(token)
+        raise
 
 
 def command_match(message: Dict[str, Any]) -> Dict[str, Any]:
@@ -12155,7 +12464,9 @@ def command_match(message: Dict[str, Any]) -> Dict[str, Any]:
     if verify_result:
         try:
             verification_token = _prepare_render_verification(
-                image, target_model["_verification_faces"], selected["model"], preview_size)
+                image, target_model["_verification_faces"], selected["model"], preview_size,
+                protection_bias=protection_bias,
+                distribution_map=selected["datasets"].get("distribution_map"))
         except Exception as exc:
             verification_error = str(exc)
 
@@ -12216,6 +12527,8 @@ def handle_command(command: Dict[str, Any]) -> None:
             result = command_match(message)
         elif command_type == "verify_result":
             result = command_verify_result(message)
+        elif command_type == "finish_verification":
+            result = command_finish_verification(message)
         elif command_type == "shutdown":
             result = {"stopping": True}
             _STOP.set()

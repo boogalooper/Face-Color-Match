@@ -37,7 +37,7 @@ function faceColorMatchApplyHistory() {
 (function () {
     var APP = {
             name: "Face Color Match",
-            version: "0.22.26",
+            version: "0.22.30",
             apiFile: "face-color-api",
             apiHost: "127.0.0.1",
             apiPortSend: 42971,
@@ -803,21 +803,87 @@ function faceColorMatchApplyHistory() {
         }
         if (!result) throw new Error(str.invalidCurveResult);
         var group = applyMatchResultInHistory(result, layerTitle(result), cfg.data.strength);
-        if (!cfg.data.verifyResult || !group || Number(cfg.data.strength) <= 0) return;
+        if (!cfg.data.verifyResult || !group || Number(cfg.data.strength) <= 0) {
+            if (result.verification_token) try { api.finishVerification(result.verification_token); } catch (_) { }
+            return;
+        }
+        var trialLayer = null, keepTrial = false, refinementInfo = null;
         try {
             if (!result.verification_token) throw new Error(result.verification_error || str.verifyFailed);
             var measured = (showProgress ? ui.progress : function (_title, fn) { return fn(function () { }); })(str.verifyResult, function (setProgress) {
-                setProgress(str.verifyResult, 20);
-                return withPreview(function (file) {
-                    setProgress(str.verifyResult, 70);
+                setProgress(str.verifyMeasure, 10);
+                var initial = withPreview(function (file) {
                     return api.verifyResult(file.fsName, result.verification_token);
                 });
+                refinementInfo = initial.refinement;
+                if (!refinementInfo) return initial;
+                setProgress(str.verifyRefine, 45);
+                trialLayer = applyRenderRefinementInHistory(refinementInfo, group);
+                setProgress(str.verifyConfirm, 65);
+                var checked = withPreview(function (file) {
+                    return api.verifyResult(file.fsName, result.verification_token);
+                });
+                if (typeof checked.accepted != "boolean") throw new Error(str.verifyFailed);
+                if (checked.accepted) {
+                    keepTrial = true;
+                    checked.refinement_before = initial.colour_after;
+                } else {
+                    trialLayer.remove();
+                    trialLayer = null;
+                }
+                setProgress(str.verifyConfirm, 100);
+                return checked;
             });
-            group.name = group.name + " [PS ΔEc " + oneDecimal(measured.colour_before) + "→" + oneDecimal(measured.colour_after) +
-                (measured.colour_worsened ? " !" : "") + "]";
+            group.name = group.name + " [PS ΔEc " + oneDecimal(measured.colour_before) + "→" +
+                (measured.refined ? oneDecimal(measured.refinement_before) + "→" : "") +
+                oneDecimal(measured.colour_after) + (measured.colour_worsened ? " !" : "") + "]";
         } catch (e) {
             try { group.name = group.name + " [" + str.verifyFailed + "]"; } catch (_) { }
             throw e;
+        } finally {
+            // A trial is kept only after the actual second render is accepted.
+            // Errors/cancellation also remove it, preserving the measured base.
+            try {
+                if (trialLayer && !keepTrial) trialLayer.remove();
+            } finally {
+                removeLutTempFiles(refinementInfo);
+                if (result.verification_token) try { api.finishVerification(result.verification_token); } catch (_) { }
+                try { app.activeDocument.activeLayer = group; } catch (_) { }
+            }
+        }
+    }
+
+    function applyRenderRefinementInHistory(info, group) {
+        var doc = app.activeDocument, layer = null, selection = null,
+            center = captureDocumentCenter();
+        faceColorMatchHistoryCallback = function () {
+            try {
+                selection = storeSelectionForAdjustmentLayers(doc);
+                doc.activeLayer = group;
+                layer = createColorLookupLayer(
+                    String(info.path), String(info.profile_path || ""),
+                    str.refinementLayer, Number(info.opacity), group
+                ).layer;
+                // Refinement is measured on the complete WB/Skin/Neutral/Tone
+                // stack, so its layer must be the top child of the same group.
+                if (group.layers.length > 1 && group.layers[0].id != layer.id)
+                    layer.move(group.layers[0], ElementPlacement.PLACEBEFORE);
+            } catch (e) {
+                if (layer) layer.remove();
+                layer = null;
+                throw e;
+            } finally {
+                restoreStoredSelection(doc, selection);
+            }
+        };
+        try {
+            doc.suspendHistory(str.verifyRefine, "faceColorMatchApplyHistory()");
+            if (!layer) throw new Error(str.verifyFailed);
+            return layer;
+        } finally {
+            faceColorMatchHistoryCallback = null;
+            removeLutTempFiles(info);
+            restoreDocumentCenter(center);
         }
     }
 
@@ -1326,7 +1392,8 @@ function faceColorMatchApplyHistory() {
             // earlier failure.
             return {
                 imported: true,
-                method: "embedded device-link ICC"
+                method: "embedded device-link ICC",
+                layer: layer
             };
         } catch (e) {
             if (layer) try { layer.remove(); } catch (_) { }
@@ -1562,6 +1629,9 @@ function faceColorMatchApplyHistory() {
         };
         this.verifyResult = function (imagePath, token) {
             return call("verify_result", { image_path: imagePath, token: token }, 45000);
+        };
+        this.finishVerification = function (token) {
+            return call("finish_verification", { token: token }, 2000);
         };
         function call(type, message, timeout) {
             var requestId = makeRequestId(), listener = new Socket(), sender = null, answer = null, started = (new Date()).getTime();
@@ -1951,17 +2021,49 @@ function faceColorMatchApplyHistory() {
         };
 
         this.ensurePresetFolder = function () {
-            var folder = new Folder(this.data.presetFolder);
+            var previous = new Folder(this.data.presetFolder),
+                legacy = new Folder(app.preferencesFolder + "/Face Color Match Presets"),
+                destination = new Folder(defaultPresetFolder()),
+                migrate = sameFolder(previous, legacy),
+                folder = migrate ? destination : previous,
+                files, i, source, target;
             if (!ensureFolder(folder))
-                throw new Error(
-                    str.settingsWriteError + "\n" + folder.fsName
-                );
+                throw new Error(str.settingsWriteError + "\n" + folder.fsName);
+            if (!migrate) return;
+
+            // Copy and verify before changing settings. Originals remain as a
+            // backup; a failed/partial copy can safely be retried next launch.
+            if (previous.exists) {
+                files = previous.getFiles(function (entry) {
+                    return entry instanceof File && /\.json$/i.test(entry.name);
+                });
+                for (i = 0; i < files.length; i++) {
+                    source = files[i];
+                    target = new File(folder.fsName + "/" + source.name);
+                    if (target.exists) {
+                        if (readTextFile(target) != readTextFile(source))
+                            throw new Error(str.presetMoveConflict + "\n" + target.fsName);
+                    } else if (!source.copy(target.fsName)) {
+                        throw new Error(str.presetMoveFailed + "\n" + source.fsName);
+                    }
+                    if (readTextFile(target) != readTextFile(source))
+                        throw new Error(str.presetMoveFailed + "\n" + target.fsName);
+                }
+            }
+            this.data.presetFolder = folder.fsName;
+            try { this.save(); }
+            catch (e) { this.data.presetFolder = previous.fsName; throw e; }
         };
 
+        function sameFolder(a, b) {
+            return normalizeFolderPath(a.fsName).replace(/\\/g, "/").toLowerCase()
+                == normalizeFolderPath(b.fsName).replace(/\\/g, "/").toLowerCase();
+        }
+
         function defaultPresetFolder() {
-            return new Folder(
-                app.preferencesFolder + "/Face Color Match Presets"
-            ).fsName;
+            var local = $.getenv("LOCALAPPDATA");
+            if (!local) throw new Error("LOCALAPPDATA is unavailable.");
+            return new Folder(local + "/JazzyScripts/FaceColorMatchRuntime/presets").fsName;
         }
 
         function defaults() {
@@ -2107,9 +2209,15 @@ function faceColorMatchApplyHistory() {
                 progressAnalyzeFace: "Анализ лица и расчёт коррекции...",
                 progressCreateCurves: "Создание корректирующих слоёв...",
                 presetFolder: "Папка пресетов",
+                presetMoveConflict: "В новой папке уже есть другой файл с таким именем. Перенос образцов остановлен:",
+                presetMoveFailed: "Не удалось скопировать и проверить образец. Исходные файлы сохранены:",
                 previewSize: "Размер анализа, px",
-                verifyResult: "Проверять результат после применения",
-                verifyHelp: "Повторный JPEG-экспорт и измерение цвета в Photoshop. Медленнее; результат измерения — в названии группы.",
+                verifyResult: "Проверять и доводить результат",
+                verifyHelp: "Повторный экспорт измеряет результат Photoshop на тех же участках кожи. При необходимости выполняется одна небольшая цветовая доводка и ещё один экспорт. Доводка остаётся только при подтверждённом улучшении; иначе исходная коррекция сохраняется. Сила группы не меняется. Медленнее; измерения показаны в названии группы.",
+                verifyMeasure: "Измерение результата Photoshop...",
+                verifyRefine: "Доводка цвета по результату Photoshop...",
+                verifyConfirm: "Проверка доводки Photoshop...",
+                refinementLayer: "Render Refinement",
                 verifyFailed: "Проверка не выполнена",
                 skipNoFace: "Пропускать изображение, если лицо не найдено",
                 layerName: "Имя слоя",
@@ -2217,9 +2325,15 @@ function faceColorMatchApplyHistory() {
                 progressAnalyzeFace: "Analyzing face and fitting correction...",
                 progressCreateCurves: "Creating adjustment layers...",
                 presetFolder: "Preset folder",
+                presetMoveConflict: "A different file with this name already exists in the new folder. Preset migration stopped:",
+                presetMoveFailed: "Could not copy and verify the preset. Original files were preserved:",
                 previewSize: "Analysis size, px",
-                verifyResult: "Verify result after applying",
-                verifyHelp: "Extra JPEG export and colour measurement in Photoshop. Slower; measurement appears in the group name.",
+                verifyResult: "Verify and refine the result",
+                verifyHelp: "Re-export measures Photoshop output on the same skin samples. If useful, one small colour refinement is applied and exported again. It is kept only after measured improvement; otherwise the original correction is retained. Group strength is unchanged. Slower; measurements appear in the group name.",
+                verifyMeasure: "Measuring Photoshop output...",
+                verifyRefine: "Refining measured Photoshop colour...",
+                verifyConfirm: "Checking Photoshop refinement...",
+                refinementLayer: "Render Refinement",
                 verifyFailed: "Not verified",
                 skipNoFace: "Skip image when no face is found",
                 layerName: "Layer name",
