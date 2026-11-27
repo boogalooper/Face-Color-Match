@@ -36,7 +36,7 @@ function faceColorMatchApplyHistory() {
 (function () {
     var APP = {
             name: "Face Color Match",
-            version: "0.22.36",
+            version: "0.22.37",
             apiFile: "face-color-api",
             apiHost: "127.0.0.1",
             apiPortSend: 42971,
@@ -807,6 +807,8 @@ function faceColorMatchApplyHistory() {
             );
         } finally {
             faceColorMatchHistoryCallback = null;
+            removeLutTempFiles(result && result.neutral_lut);
+            removeLutTempFiles(result && result.skin_lut);
             restoreDocumentCenter(documentCenter);
         }
         return createdGroup;
@@ -1020,6 +1022,8 @@ function faceColorMatchApplyHistory() {
 
     function applyMatchResult(result, groupName, opacity) {
         var doc = app.activeDocument,
+            originalLayer = doc.activeLayer,
+            originalChannels = doc.activeChannels,
             group = null,
             storedSelection = null,
             neutralLut = result.neutral_lut || null,
@@ -1027,12 +1031,13 @@ function faceColorMatchApplyHistory() {
             created = 0;
 
         try {
+            doc.activeChannels = doc.componentChannels;
             storedSelection = storeSelectionForAdjustmentLayers(doc);
             group = doc.layerSets.add();
             try { group.name = groupName; } catch (_) { }
-            try {
-                group.opacity = Math.max(0, Math.min(100, Number(opacity)));
-            } catch (_) { }
+            var groupOpacity = Number(opacity);
+            if (!isFinite(groupOpacity)) groupOpacity = 100;
+            group.opacity = Math.max(0, Math.min(100, groupOpacity));
 
             if (result.wb_curves) {
                 createCurvesLayer(
@@ -1091,6 +1096,7 @@ function faceColorMatchApplyHistory() {
             return group;
         } catch (e) {
             if (group) try { group.remove(); } catch (_) { }
+            try { doc.activeLayer = originalLayer; } catch (_) { }
             throw e;
         } finally {
             // Python-created LUT payloads are only transport files. Photoshop
@@ -1099,11 +1105,12 @@ function faceColorMatchApplyHistory() {
             removeLutTempFiles(neutralLut);
             removeLutTempFiles(skinLut);
             restoreStoredSelection(doc, storedSelection);
+            try { doc.activeChannels = originalChannels; } catch (_) { }
         }
     }
 
     function storeSelectionForAdjustmentLayers(doc) {
-        var hasSelection = false, channel = null;
+        var hasSelection = false, channel = null, stored = false;
         try { var bounds = doc.selection.bounds; hasSelection = !!bounds; }
         catch (_) { hasSelection = false; }
         if (!hasSelection) return null;
@@ -1111,11 +1118,13 @@ function faceColorMatchApplyHistory() {
             channel = doc.channels.add();
             channel.name = "__FaceColorMatchSelection__";
             doc.selection.store(channel);
+            stored = true;
+            doc.activeChannels = doc.componentChannels;
             doc.selection.deselect();
             return channel;
         } catch (e) {
             if (channel) {
-                try { doc.selection.load(channel, SelectionType.REPLACE); } catch (_) { }
+                if (stored) try { doc.selection.load(channel, SelectionType.REPLACE); } catch (_) { }
                 try { channel.remove(); } catch (_) { }
             }
             throw new Error(str.selectionPreserveFailed + "\n" + errorText(e));
@@ -1175,15 +1184,16 @@ function faceColorMatchApplyHistory() {
         make.putObject(c2t("Usng"), c2t("AdjL"), using);
         executeAction(c2t("Mk  "), make, DialogModes.NO);
         layer = app.activeDocument.activeLayer;
-        try { layer.name = name; } catch (_) { }
-        setActiveLayerBlendMode(blendModeName);
         try {
+            layer.name = name;
+            setActiveLayerBlendMode(blendModeName);
             var op = Number(opacity);
-            if (isNaN(op)) op = 100;
+            if (!isFinite(op)) op = 100;
             layer.opacity = Math.max(0, Math.min(100, op));
-        } catch (_) { }
-        if (parentGroup) {
-            try { layer.move(parentGroup, ElementPlacement.INSIDE); } catch (_) { }
+            if (parentGroup) layer.move(parentGroup, ElementPlacement.INSIDE);
+        } catch (e) {
+            try { layer.remove(); } catch (_) { }
+            throw e;
         }
     }
 
@@ -1258,16 +1268,12 @@ function faceColorMatchApplyHistory() {
             executeAction(c2t("setd"), setDesc, DialogModes.NO);
 
             layer = doc.activeLayer;
-            try { layer.name = name; } catch (_) { }
+            layer.name = name;
             setActiveLayerBlendMode("color");
-            try {
-                var op = Number(opacity);
-                if (isNaN(op)) op = 100;
-                layer.opacity = Math.max(0, Math.min(100, op));
-            } catch (_) { }
-            if (parentGroup) {
-                try { layer.move(parentGroup, ElementPlacement.INSIDE); } catch (_) { }
-            }
+            var op = Number(opacity);
+            if (!isFinite(op)) op = 100;
+            layer.opacity = Math.max(0, Math.min(100, op));
+            if (parentGroup) layer.move(parentGroup, ElementPlacement.INSIDE);
 
             // Both payloads are embedded into the Color Lookup descriptor.
             // Their disk copies are removed centrally by applyMatchResult(),
@@ -1859,6 +1865,16 @@ function faceColorMatchApplyHistory() {
         var SETTINGS_VERSION = 12;
         this.data = defaults();
 
+        function supportedSettings(value) {
+            if (!value || typeof value != "object" ||
+                Number(value.settingsVersion) !== SETTINGS_VERSION) return false;
+            var required = ["presetFolder", "selectedPresetId", "previewSize", "strength",
+                            "protectionBias", "faceSelectionMode", "layerName", "skipNoFace"], i;
+            for (i = 0; i < required.length; i++)
+                if (value[required[i]] === undefined) return false;
+            return true;
+        }
+
         this.load = function () {
             var file = settingsFile(), backup = new File(file.fsName + ".bak"),
                 legacy = new File(app.preferencesFolder + "/" + APP.settingsFile),
@@ -1866,17 +1882,14 @@ function faceColorMatchApplyHistory() {
                 loaded = null, i;
             for (i = 0; i < candidates.length; i++) {
                 if (!candidates[i].exists) continue;
-                try { loaded = jsonParse(readTextFile(candidates[i])); break; }
+                try {
+                    loaded = jsonParse(readTextFile(candidates[i]));
+                    if (supportedSettings(loaded)) break;
+                    loaded = null;
+                }
                 catch (_) { loaded = null; }
             }
             if (!loaded) return;
-
-            // Preserve supported preferences; unknown schema versions use defaults.
-            if (
-                !loaded ||
-                typeof loaded != "object" ||
-                Number(loaded.settingsVersion) !== SETTINGS_VERSION
-            ) return;
 
             if (loaded.neutralProtection === undefined)
                 loaded.neutralProtection = 0;
@@ -2270,6 +2283,7 @@ function faceColorMatchApplyHistory() {
                 lutReadFailed: "Could not read the LUT.",
                 lutProfileReadFailed: "Could not read the LUT ICC profile.",
                 lutProfileInvalid: "The LUT ICC profile is invalid or truncated.",
+                selectionPreserveFailed: "Could not safely preserve the active selection. Colour matching was cancelled.",
                 previewRestoreFailed: "Could not restore the document after preparing the analysis image."
             },
             key,
@@ -2310,8 +2324,8 @@ function faceColorMatchApplyHistory() {
     }
 
     function readTextFile(file) {
-        if (!file.open("r")) throw new Error("Could not read file:\n" + file.fsName);
         file.encoding = "UTF8";
+        if (!file.open("r")) throw new Error("Could not read file:\n" + file.fsName);
         try { return file.read(); }
         finally { try { file.close(); } catch (_) { } }
     }
@@ -2320,11 +2334,11 @@ function faceColorMatchApplyHistory() {
             staged = new File(path + ".new"), backup = new File(path + ".bak"),
             original = new File(path), moved = false;
         if (parent && !ensureFolder(parent)) throw new Error("Could not create folder:\n" + parent.fsName);
-        staged.encoding = "UTF8";
-        if (!staged.open("w")) throw new Error("Could not write file:\n" + staged.fsName);
-        try { if (staged.write(text) === false) throw new Error("Could not write file:\n" + staged.fsName); }
-        finally { staged.close(); }
         try {
+            staged.encoding = "UTF8";
+            if (!staged.open("w")) throw new Error("Could not write file:\n" + staged.fsName);
+            try { if (staged.write(text) === false) throw new Error("Could not write file:\n" + staged.fsName); }
+            finally { staged.close(); }
             if (readTextFile(staged) != text) throw new Error("Could not verify settings:\n" + path);
             if (original.exists) {
                 if (backup.exists && !backup.remove()) throw new Error("Could not replace settings backup:\n" + backup.fsName);

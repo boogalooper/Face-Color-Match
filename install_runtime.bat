@@ -2,8 +2,8 @@
 setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0"
 
-set "INSTALLER_VERSION=3"
-set "SCRIPT_VERSION=0.22.36"
+set "INSTALLER_VERSION=4"
+set "SCRIPT_VERSION=0.22.37"
 set "RUNTIME=%LOCALAPPDATA%\JazzyScripts\FaceColorMatchRuntime"
 set "VENV=%RUNTIME%\venv"
 set "UV_DIR=%VENV%\uv"
@@ -261,11 +261,16 @@ exit /b 0
 
 :check_server_not_running
 if exist "%PY%" (
+    "%PY%" -c "import socket,json,pathlib" >nul 2>&1
+    if errorlevel 1 goto :check_server_fallback
     "%PY%" "%PAYLOAD%\install_runtime_files.py" --stop-server
     if not errorlevel 1 exit /b 0
+    echo [ERROR] The server could not be stopped safely. No runtime files were updated.
+    exit /b 1
 )
-rem If the previous interpreter is broken, repair is safe only on a free port.
-powershell.exe -NoProfile -Command "$c=New-Object Net.Sockets.TcpClient; try { if ($c.ConnectAsync('127.0.0.1',42971).Wait(300)) { exit 1 }; exit 0 } catch { exit 0 } finally { $c.Dispose() }"
+:check_server_fallback
+rem A broken/missing interpreter may be repaired only with a free lock and port.
+powershell.exe -NoProfile -Command "$f=Join-Path $env:VENV 'server.lock'; $s=$null; try { if (Test-Path -LiteralPath $f) { $s=[IO.File]::Open($f,'Open','ReadWrite','ReadWrite'); $s.Lock(0,1); $s.Unlock(0,1) } } catch { exit 1 } finally { if ($s) { $s.Dispose() } }; $c=New-Object Net.Sockets.TcpClient; try { if ($c.ConnectAsync('127.0.0.1',42971).Wait(300)) { exit 1 }; exit 0 } catch { exit 0 } finally { $c.Dispose() }"
 if errorlevel 1 (
     echo [ERROR] TCP port 42971 is occupied. No runtime files were updated.
     echo Finish the running operation and retry the installer.

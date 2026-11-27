@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 APP_NAME = "Face Color Match"
-VERSION = "0.22.36"
+VERSION = "0.22.37"
 API_PROTOCOL = 1
 API_HOST = "127.0.0.1"
 API_RECEIVE_PORT = 42971
@@ -126,8 +126,11 @@ def log_exception(prefix: str) -> None:
 def atomic_json_write(path: Path, data: Dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(str(tmp), str(path))
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(str(tmp), str(path))
+    finally:
+        _safe_unlink(tmp)
 
 
 def write_startup_status(status: str, message: str = "", **extra: Any) -> None:
@@ -9241,8 +9244,6 @@ def fit_smooth_match(
     wb_candidate_fit = wb_eval["fit_after"]
     wb_candidate_validation = wb_eval["validation_after"]
     wb_validation_stats = wb_eval["validation_stats"]
-    wb_collateral_pixels = wb_eval["collateral_after"]
-    wb_pixel_safety = wb_eval["pixel_safety"]
     wb_used = bool(wb_eval["used"])
     neutral_lut: Optional[Dict[str, Any]] = None
     if wb_used:
@@ -9254,7 +9255,6 @@ def fit_smooth_match(
         wb_curves = None
         wb_fit_rows = [dict(row) for row in fit_rows]
         wb_validation_rows = [dict(row) for row in validation_rows]
-        wb_collateral_pixels = collateral_raw.copy()
         after_wb = before_original
         wb_validation_stats = _stage_stats(validation_rows, wb_validation_rows)
     after_neutral = after_wb
@@ -10016,12 +10016,6 @@ def fit_smooth_match(
         )["nonworse_fraction"] if final_skin_lut is not None else 1.0,
     }
 
-    # Tone has its own stable Auto colour anchor. It must not be refitted when
-    # Accuracy/Safety or Neutral Protect move, otherwise a discrete Tone fit
-    # could re-introduce a visual jump into an otherwise continuous slider.
-    # The anchor uses the selected Auto WB/Skin architecture at its Auto amount
-    # and no Neutral Protect. All user-facing colour sliders then change only
-    # their own layer opacity while Tone keeps one invariant curve/safety cap.
     # Tone is fitted after the actual requested colour state. Its own slider
     # still changes only the opacity of one curve, independently of colour
     # architecture selection. Include both neutral endpoints for validation.
@@ -11145,7 +11139,8 @@ def load_preset(path: Path) -> Dict[str, Any]:
         data = json.loads(path.read_text(encoding="utf-8"))
     except Exception as exc:
         raise ApiError(f"Could not read preset: {path}\n{exc}", "PRESET_READ_ERROR")
-    if data.get("kind") != "face-color-match-preset" or int(data.get("format_version") or 0) != 1:
+    if (not isinstance(data, dict) or data.get("kind") != "face-color-match-preset"
+            or data.get("format_version") not in (1, "1")):
         raise ApiError(f"Unsupported preset format: {path}", "PRESET_FORMAT_ERROR")
     if not isinstance(data.get("reference_model"), dict):
         raise ApiError(f"Preset does not contain reference measurements: {path}", "PRESET_FORMAT_ERROR")

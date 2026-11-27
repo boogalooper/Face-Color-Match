@@ -27,11 +27,12 @@ def install(payload: Path, destination: Path, installer: Path) -> None:
     for name in required:
         copy_checked(payload / name, destination / name)
     copy_checked(installer, destination / 'install_runtime.bat')
-    readme = payload / 'README.md'
-    if not readme.is_file():
-        readme = payload.parent / 'README.md'
-    if readme.is_file():
-        copy_checked(readme, destination / 'README.md')
+    for name in ('README.md', 'AUDIT.md'):
+        document = payload / name
+        if not document.is_file():
+            document = payload.parent / name
+        if document.is_file():
+            copy_checked(document, destination / name)
     (destination / 'presets').mkdir(exist_ok=True)
     (destination / 'tmp').mkdir(exist_ok=True)
     if (payload / 'models' / 'README.txt').is_file():
@@ -40,7 +41,33 @@ def install(payload: Path, destination: Path, installer: Path) -> None:
     print(f'Runtime code installed: {destination}')
 
 
-def stop_server(host='127.0.0.1', port=42971, reply_port=42972, timeout=15.0):
+def server_lock_busy(root: Path) -> bool:
+    """A bound-but-not-listening server still owns its runtime files."""
+    try:
+        handle = (root / 'server.lock').open('r+b')
+    except FileNotFoundError:
+        return False
+    with handle:
+        if os.name == 'nt':
+            import msvcrt
+            handle.seek(0)
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                return True
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    return False
+
+
+def stop_server(host='127.0.0.1', port=42971, reply_port=42972, timeout=15.0,
+                runtime_root=None):
     """Gracefully stop only a recognized Face Color Match server before update."""
     import json
     import socket
@@ -54,7 +81,10 @@ def stop_server(host='127.0.0.1', port=42971, reply_port=42972, timeout=15.0):
         except OSError:
             return False
 
+    root = Path(runtime_root) if runtime_root is not None else Path(sys.prefix)
     if not listening():
+        if server_lock_busy(root):
+            raise RuntimeError('Face Color Match is starting or stopping. Wait and retry the installer.')
         return
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind((host, reply_port))
@@ -92,7 +122,7 @@ def stop_server(host='127.0.0.1', port=42971, reply_port=42972, timeout=15.0):
         request('shutdown')
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if not listening():
+        if not listening() and not server_lock_busy(root):
             return
         time.sleep(0.1)
     raise TimeoutError('Face Color Match did not stop; runtime files were not updated.')
