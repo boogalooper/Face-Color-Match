@@ -14,7 +14,6 @@ import struct
 import os
 import socket
 import sys
-import tempfile
 import threading
 import time
 import traceback
@@ -23,7 +22,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 APP_NAME = "Face Color Match"
-VERSION = "0.22.30"
+VERSION = "0.22.34"
 API_PROTOCOL = 1
 API_HOST = "127.0.0.1"
 API_RECEIVE_PORT = 42971
@@ -36,7 +35,6 @@ MAX_REFERENCE_CLUSTERS = 3
 MIN_REFERENCE_CLUSTER_WEIGHT = 3
 MIN_REFERENCE_CLUSTER_MEMBERS = 2
 PIXEL_PROBE_SAMPLES = 16
-VERIFICATION_SAMPLES = 48
 PIXEL_PROBE_MAX_ROWS = 64
 LUT_COLOR_PROBE_CELLS = 256
 SUPPORTED_PYTHON = {(3, 11)}
@@ -59,14 +57,12 @@ _SERIES_WB_LOCK = threading.Lock()
 ICC_DEVICE_LINK_PREFIX_B64 = "AAXfhEFEQkUEAAAAbGlua1JHQiBSR0IgB94AAwAeABEAFQAUYWNzcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPbWAAEAAAAA0y1BREJFYtxwgQfncSw/acronFWsjAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEZGVzYwAAALQAAAAsY3BydAAAAOAAAABucHNlcQAAAVAAAAB0QTJCMAAAAcQABd3AbWx1YwAAAAAAAAABAAAADGVuVVMAAAAQAAAAHAAyADUAdAAuADMAZABsAABtbHVjAAAAAAAAAAEAAAAMZW5VUwAAAFIAAAAcAEMAbwBwAHkAcgBpAGcAaAB0ACAAMgAwADEANAAgAEEAZABvAGIAZQAgAFMAeQBzAHQAZQBtAHMAIABJAG4AYwBvAHIAcABvAHIAYQB0AGUAZAAAcHNlcQAAAAAAAAACAAAAAAAAAAAAAAAAAAAAAAAAAABtbHVjAAAAAAAAAAAAAAAMbWx1YwAAAAAAAAAAAAAADAAAAAAAAAAAAAAAAAAAAAAAAAAAbWx1YwAAAAAAAAAAAAAADG1sdWMAAAAAAAAAAAAAAAxtQUIgAAAAAAMDAAAAAAAgAAAARAAAAHQAAACYAAXcrGN1cnYAAAAAAAAAAGN1cnYAAAAAAAAAAGN1cnYAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAGN1cnYAAAAAAAAAAGN1cnYAAAAAAAAAAGN1cnYAAAAAAAAAACgoKAAAAAAAAAAAAAAAAAACAAAA"
 ICC_DEVICE_LINK_SUFFIX_B64 = "Y3VydgAAAAAAAAAoAAAGkA0gE7EaQSDRJ2It8jSDOxNBo0g0TsRVVVvlYnVpBm+WdiZ8t4NHidiQaJb4nYmkGaqqsTq3yr5bxOvLe9IM2JzfLeW97E3y3vlu//9jdXJ2AAAAAAAAACgAAAaQDSATsRpBINEnYi3yNIM7E0GjSDROxFVVW+VidWkGb5Z2Jny3g0eJ2JBolvidiaQZqqqxOrfKvlvE68t70gzYnN8t5b3sTfLe+W7//2N1cnYAAAAAAAAAKAAABpANIBOxGkEg0SdiLfI0gzsTQaNINE7EVVVb5WJ1aQZvlnYmfLeDR4nYkGiW+J2JpBmqqrE6t8q+W8Try3vSDNic3y3lvexN8t75bv//"
 
-SCRIPT_FILE = Path(__file__).resolve()
-SCRIPT_DIR = SCRIPT_FILE.parent
-RUNTIME_ROOT = Path(sys.prefix).resolve().parent
-MODEL_DIR = Path(sys.prefix).resolve() / "models"
+RUNTIME_ROOT = Path(__file__).resolve().parent
+MODEL_DIR = RUNTIME_ROOT / "models"
 YUNET_MODEL = MODEL_DIR / "face_detection_yunet_2023mar.onnx"
-TEMP_DIR = Path(tempfile.gettempdir())
+TEMP_DIR = RUNTIME_ROOT / "tmp"
+TEMP_DIR.mkdir(parents=True, exist_ok=True)
 STARTUP_STATUS_FILE = TEMP_DIR / "face-color-match-startup.json"
-LAUNCH_CONFIG_FILE = TEMP_DIR / "face-color-match-launch.json"  # legacy cleanup only
 LOG_FILE = RUNTIME_ROOT / "server.log"
 
 
@@ -90,11 +86,7 @@ def cleanup_stale_temp_payloads() -> None:
         "face-color-match-*.png",
         "face-color-match-lut-*.cube",
         "face-color-match-lut-*.icc",
-        # Older residual payload names are also cleaned for compatibility.
-        "face-color-match-residual-*.cube",
-        "face-color-match-residual-*.icc",
         "face-color-match-startup.json.tmp",
-        "face-color-match-launch.json.tmp",
     )
     for pattern in patterns:
         try:
@@ -108,9 +100,7 @@ def cleanup_clean_shutdown_files() -> None:
     """Remove bridge bookkeeping/log files after a normal server shutdown."""
     for path in (
         STARTUP_STATUS_FILE,
-        LAUNCH_CONFIG_FILE,
         STARTUP_STATUS_FILE.with_suffix(STARTUP_STATUS_FILE.suffix + ".tmp"),
-        LAUNCH_CONFIG_FILE.with_suffix(LAUNCH_CONFIG_FILE.suffix + ".tmp"),
     ):
         _safe_unlink(path)
 
@@ -177,7 +167,8 @@ def _validate_private_runtime() -> None:
         local = os.environ.get("LOCALAPPDATA", "").strip()
         expected = (Path(local) / "JazzyScripts" / "FaceColorMatchRuntime" / "venv").resolve() if local else None
         actual = Path(sys.prefix).resolve()
-        if expected is None or os.path.normcase(str(actual)) != os.path.normcase(str(expected)):
+        if (expected is None or os.path.normcase(str(actual)) != os.path.normcase(str(expected))
+                or os.path.normcase(str(RUNTIME_ROOT)) != os.path.normcase(str(expected))):
             write_startup_status(
                 "error",
                 "Face Color Match must run from its private runtime. "
@@ -1152,7 +1143,7 @@ def _semantic_illumination_summary_from_pixels(
 
 
 def _anchors_from_pixels(
-    pixels: np.ndarray, retain_samples: bool = False, retain_indices: bool = False, all_sample_indices: bool = False,
+    pixels: np.ndarray, retain_samples: bool = False,
 ) -> List[Dict[str, Any]]:
     if pixels.shape[0] < 25:
         return []
@@ -1203,8 +1194,6 @@ def _anchors_from_pixels(
         if retain_samples:
             indices = np.linspace(0, len(sample) - 1, min(PIXEL_PROBE_SAMPLES, len(sample))).round().astype(int)
             result[-1]["pixel_sample"] = sample[indices].astype(np.uint8).tolist()
-            if retain_indices:
-                result[-1]["sample_indices"] = order[lo:hi].tolist() if all_sample_indices else order[lo + indices].tolist()
     return result
 
 
@@ -1407,7 +1396,6 @@ def analyze_face(
     image: np.ndarray,
     face_selection_mode: Any = None,
     independent_validation: bool = False,
-    capture_geometry: bool = False,
 ) -> Dict[str, Any]:
     faces = detect_faces(image)
     if not faces:
@@ -1444,8 +1432,6 @@ def analyze_face(
         result_face["selected_face_count"] = 1
         result_face["detected_face_count"] = int(len(faces))
         result["face"] = result_face
-        if capture_geometry:
-            result["_verification_faces"] = selected_faces
         return result
 
     # If even one face cannot supply a holdout, retain the original full-data
@@ -1511,8 +1497,6 @@ def analyze_face(
             merged["validation_sampling"] = "spatial-block-holdout"
         else:
             merged["validation_sampling"] = "partial-face-support"
-    if capture_geometry:
-        merged["_verification_faces"] = selected_faces
     return merged
 
 
@@ -2126,24 +2110,68 @@ def _rows_ab_error(rows: List[Dict[str, Any]]) -> float:
     return float(np.sum(errors * weights) / max(1e-9, float(np.sum(weights))))
 
 
+def _white_balance_hue_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """WB targets hue while leaving source lightness/chroma to Skin and Tone.
+
+    A reference-relative RGB fit otherwise explains a natural skin chroma
+    difference by a global warm/cool cast. Use private reference copies: all
+    downstream skin fitting and validation retain the original reference.
+    """
+    if not rows:
+        return []
+    source = _lab_array_from_rgb(np.asarray([
+        _anchor_rgb(row["target"]) for row in rows
+    ], dtype=np.float64))
+    reference = np.asarray([
+        _reference_lab_from_anchor(row["reference"]) for row in rows
+    ], dtype=np.float64)
+    source_c = np.linalg.norm(source[:, 1:], axis=1)
+    reference_c = np.linalg.norm(reference[:, 1:], axis=1)
+    # Hue is undefined near neutral. Fade the requested rotation there rather
+    # than allowing noisy a/b values to choose a global RGB direction.
+    confidence = np.minimum(_smoothstep(source_c, 5.0, 15.0),
+                            _smoothstep(reference_c, 5.0, 15.0))
+    source_h = np.arctan2(source[:, 2], source[:, 1])
+    reference_h = np.arctan2(reference[:, 2], reference[:, 1])
+    difference = np.arctan2(np.sin(reference_h - source_h),
+                            np.cos(reference_h - source_h))
+    hue = source_h + confidence * difference
+    goal = source.copy()
+    goal[:, 1] = source_c * np.cos(hue)
+    goal[:, 2] = source_c * np.sin(hue)
+    rgb = _rgb_array_from_lab(goal)
+    result = []
+    for row, pixel, lab in zip(rows, rgb, goal):
+        ref = dict(row["reference"])
+        ref.update(dict(zip(("r", "g", "b"), map(float, pixel))))
+        ref["mean_lab"] = lab.tolist()
+        ref["y"] = float(np.dot(pixel, [0.2126, 0.7152, 0.0722]))
+        result.append(dict(row, reference=ref))
+    return result
+
+
 def _fit_relative_white_balance(
     rows: List[Dict[str, Any]],
     illumination_rows: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Fit pooled WB plus a guarded semantic linear-light alternative.
+    """Fit global WB without using the reference skin's absolute chroma.
 
-    The pooled solution is optimized independently and always remains a valid
-    baseline. A semantic solution may replace it only if it keeps the
-    pooled fit effectively unchanged while explaining coherent anatomical
-    diffuse regions materially better.
+    Both pooled and semantic candidates use hue targets at the source L*/C*.
+    Exposure geometry remains measured from original diffuse-zone pairs.
     """
     illumination_rows = illumination_rows or []
+    original_geometry = _linear_illumination_model(illumination_rows).get("geometry_exposure")
+    rows = _white_balance_hue_rows(rows)
+    illumination_rows = _white_balance_hue_rows(illumination_rows)
     linear_model = _linear_illumination_model(illumination_rows)
+    if original_geometry is not None:
+        linear_model["geometry_exposure"] = original_geometry
     disabled = {
         "enabled": False,
         "confidence": 0.0,
         "neutral_pixels": 0,
         "candidate_chroma": 0.0,
+        "skin_chroma_separated": True,
         "gains": {"r": 1.0, "g": 1.0, "b": 1.0},
         "mean_rgb": {"r": 0.0, "g": 0.0, "b": 0.0},
         "source": "reference-relative-pooled",
@@ -2310,7 +2338,10 @@ def _fit_relative_white_balance(
                         scale, best, changed = candidate_scale, value, True
         return semantic_params_from_scale(scale), best, scale
 
-    pooled_params, _ = optimize(pooled_initial, pooled_score)
+    pooled_params, pooled_loss = optimize(pooled_initial, pooled_score)
+    identity_loss = pooled_score(np.zeros(2, dtype=np.float64))
+    if identity_loss <= pooled_loss + 1e-8:
+        pooled_params = np.zeros(2, dtype=np.float64)
     selected_params = pooled_params
     semantic_selected = False
     semantic_scale = 1.0
@@ -8392,7 +8423,7 @@ def _residual_promotion_evidence(
 
 def _pixel_probe_summary(probe: Dict[str, Any], pixels: np.ndarray) -> Dict[str, Any]:
     """Re-measure fixed groups after transforming their actual RGB samples."""
-    groups = np.asarray(pixels, dtype=np.float64).reshape(-1, probe.get("samples_per_row", PIXEL_PROBE_SAMPLES), 3)
+    groups = np.asarray(pixels, dtype=np.float64).reshape(-1, PIXEL_PROBE_SAMPLES, 3)
     medians = np.median(groups, axis=1)
     labs = _lab_array_from_rgb(groups.reshape(-1, 3)).reshape(groups.shape)
     lab_centers = np.median(labs, axis=1)
@@ -8407,7 +8438,7 @@ def _pixel_probe_summary(probe: Dict[str, Any], pixels: np.ndarray) -> Dict[str,
     return {"median_rgb": medians, "spread": spread, "colour_errors": colour_errors, "full_errors": full_errors}
 
 
-def _prepare_pixel_probe(rows: List[Dict[str, Any]], samples_per_row=PIXEL_PROBE_SAMPLES) -> Optional[Dict[str, Any]]:
+def _prepare_pixel_probe(rows: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """Prepare fixed-size groups; base fitting retains its original 16 samples."""
     chosen = []
     samples = []
@@ -8419,10 +8450,10 @@ def _prepare_pixel_probe(rows: List[Dict[str, Any]], samples_per_row=PIXEL_PROBE
         arr = np.asarray(raw, dtype=np.float64)
         if arr.ndim != 2 or arr.shape[1] != 3 or not np.all(np.isfinite(arr)):
             continue
-        indices = np.linspace(0, len(arr) - 1, samples_per_row).round().astype(int)
+        indices = np.linspace(0, len(arr) - 1, PIXEL_PROBE_SAMPLES).round().astype(int)
         samples.append(np.clip(arr[indices], 0.0, 255.0))
         chosen.append(row)
-        counts.append(min(len(arr), samples_per_row))
+        counts.append(min(len(arr), PIXEL_PROBE_SAMPLES))
     if len(chosen) < 6:
         return None
     if len(chosen) > PIXEL_PROBE_MAX_ROWS:
@@ -8430,7 +8461,7 @@ def _prepare_pixel_probe(rows: List[Dict[str, Any]], samples_per_row=PIXEL_PROBE
         chosen = [chosen[i] for i in indices]
         samples = [samples[i] for i in indices]
         counts = [counts[i] for i in indices]
-    probe = {"samples_per_row": samples_per_row, "rows": chosen, "pixels": np.asarray(samples).reshape(-1, 3), "sample_count": int(sum(counts))}
+    probe = {"rows": chosen, "pixels": np.asarray(samples).reshape(-1, 3), "sample_count": int(sum(counts))}
     probe["reference_labs"] = np.asarray([_reference_lab_from_anchor(row["reference"]) for row in chosen])
     probe["weights"] = np.asarray([max(1e-4, float(row.get("weight", 1.0))) for row in chosen])
     probe["cheek_masks"] = [np.asarray([row.get("zone") == zone for row in chosen]) for zone in ("left_cheek", "right_cheek")]
@@ -10416,6 +10447,7 @@ def fit_smooth_match(
         "slider_skin_effective_cap": round(float(skin_accuracy_cap * identity_scale), 4),
         "wb_used": bool(wb_curves),
         "wb_source": str(wb_raw.get("source") or "reference-relative-pooled"),
+        "wb_skin_chroma_separated": bool(wb_raw.get("skin_chroma_separated")),
         "wb_guard_scale": round(float(wb_raw.get("wb_guard_scale", 1.0) or 0.0), 4),
         "wb_guard_trust": round(float(wb_raw.get("wb_guard_trust", 1.0) or 0.0), 4),
         "wb_guard_reason": str(wb_raw.get("wb_guard_reason") or "none"),
@@ -12015,291 +12047,6 @@ def _select_reference_hypothesis(
 
 
 
-# Optional closed-loop Photoshop verification. Retain fixed coordinates and
-# small RGB samples, never a full preview. At most one residual is proposed;
-# its actual render must pass the same controls before JSX keeps the layer.
-_VERIFICATION_JOBS: Dict[str, Dict[str, Any]] = {}
-
-
-def _prune_verification_jobs() -> None:
-    now = time.monotonic()
-    for token, job in list(_VERIFICATION_JOBS.items()):
-        if now - job["created"] > 600.0:
-            _discard_verification_job(token)
-
-
-def _discard_verification_job(token):
-    job = _VERIFICATION_JOBS.pop(token, None)
-    if job is not None:
-        _cleanup_match_result_assets({"skin_lut": job.get("refinement")})
-    return job is not None
-
-
-def command_finish_verification(message):
-    return {"released": _discard_verification_job(str(message.get("token") or ""))}
-
-
-def _verification_sample_positions(rgb, positions):
-    """Reject local chroma outliers, then spread unique samples over the zone.
-
-    Called separately for each original tonal window. Selection is frozen before
-    correction, so later exports cannot improve scores by dropping bad pixels.
-    """
-    positions = np.unique(positions)
-    if len(positions) < 8:
-        return positions
-    pixels = rgb.reshape(-1, 3)[positions]
-    ab = _lab_array_from_rgb(pixels)[:, 1:]
-    distance = np.linalg.norm(ab - np.median(ab, axis=0), axis=1)
-    center = np.median(distance)
-    mad = np.median(np.abs(distance - center))
-    keep = distance <= max(6.0, center + 3.5 * 1.4826 * mad)
-    if np.count_nonzero(keep) < 8:
-        return np.empty(0, dtype=int)
-    positions = positions[keep]
-    if len(positions) <= VERIFICATION_SAMPLES:
-        return positions
-    # Deterministic farthest-point sampling avoids dense adjacent selections.
-    width = rgb.shape[1]
-    xy = np.column_stack((positions % width, positions // width)).astype(float)
-    chosen = [int(np.argmin(np.sum((xy - np.median(xy, axis=0)) ** 2, axis=1)))]
-    distances = np.full(len(xy), np.inf)
-    for _ in range(VERIFICATION_SAMPLES - 1):
-        distances = np.minimum(distances, np.sum((xy - xy[chosen[-1]]) ** 2, axis=1))
-        distances[chosen] = -1
-        chosen.append(int(np.argmax(distances)))
-    return positions[chosen]
-
-
-def _prepare_render_verification(image, faces, reference, preview_size, protection_bias=0.0,
-                                 distribution_map=None):
-    rows = []
-    refs = _anchor_map(reference)
-    pooled = _pooled_anchor_map(reference)
-    qweights = dict(zip([round(q, 2) for q in TONE_Q], TONE_WEIGHTS))
-    for face_index, face in enumerate(faces):
-        patch, landmarks = canonical_face_patch(image, face)
-        rgb = cv2.cvtColor(patch, cv2.COLOR_BGR2RGB)
-        mask, zones, _ = _skin_mask_from_patch(rgb, landmarks)
-        for zone, zone_mask in zones.items():
-            positions = np.flatnonzero((mask > 0) & (zone_mask > 0))
-            pixels = rgb.reshape(-1, 3)[positions]
-            for anchor in _anchors_from_pixels(pixels, True, True, all_sample_indices=True):
-                q = round(anchor["q"], 2)
-                ref = (distribution_map.get((zone, q)) if distribution_map
-                       else pooled.get(q) or refs.get((zone, q)))
-                if ref is None:
-                    continue
-                indices = positions[np.asarray(anchor.pop("sample_indices"), dtype=int)]
-                indices = _verification_sample_positions(rgb, indices)
-                if len(indices) < 8:
-                    continue
-                unique_count = len(indices)
-                indices = indices[np.linspace(0, len(indices)-1, VERIFICATION_SAMPLES).round().astype(int)]
-                anchor["pixel_sample"] = rgb.reshape(-1, 3)[indices].tolist()
-                rows.append({"zone": zone, "q": q, "target": anchor,
-                             "reference": ref, "weight": ZONE_WEIGHTS.get(zone, 1.0)*qweights.get(q, 1.0),
-                             "face_index": face_index, "positions": indices, "unique_count": unique_count})
-    probe = _prepare_pixel_probe(rows, VERIFICATION_SAMPLES)
-    if probe is None:
-        raise ApiError("Not enough fixed skin samples for verification.", "INSUFFICIENT_MATCH_DATA")
-    probe["sample_count"] = sum(row["unique_count"] for row in probe["rows"])
-    _prune_verification_jobs()
-    while len(_VERIFICATION_JOBS) >= 4:
-        _discard_verification_job(next(iter(_VERIFICATION_JOBS)))
-    # Fixed background locations make predicted and rendered spill checks
-    # comparable. Exclude every detected/selected face from this sample.
-    h, w = image.shape[:2]
-    positions = np.linspace(0, h * w - 1, min(8192, h * w)).astype(int)
-    yy, xx = positions // w, positions % w
-    outside = np.ones(len(positions), dtype=bool)
-    for face in faces:
-        x, y, fw, fh = map(float, face["bbox"])
-        outside &= ~((xx >= x) & (xx < x + fw) & (yy >= y) & (yy < y + fh))
-    positions = positions[outside]
-    pixels = cv2.cvtColor(image, cv2.COLOR_BGR2RGB).reshape(-1, 3)[positions]
-    positions = positions[_collateral_sample_indices(pixels, 1400)]
-    guard = _prepare_skin_identity_guard(probe["rows"])
-    if guard.get("available"):
-        guard["limits"] = guard["limits"] * _lerp(1.0, 3.0, _accuracy_profile_mix(protection_bias))
-    token = uuid.uuid4().hex
-    _VERIFICATION_JOBS[token] = {"created": time.monotonic(), "faces": faces,
-        "shape": image.shape, "preview_size": preview_size, "probe": probe,
-        "collateral_positions": positions, "identity_guard": guard,
-        "protection_bias": float(protection_bias), "stage": "baseline"}
-    return token
-
-
-def _verification_measurement(probe, pixels):
-    after = _pixel_probe_summary(probe, pixels)
-    result = {"sample_count": probe["sample_count"]}
-    for name, key in (("colour", "colour_errors"), ("full", "full_errors")):
-        for stage, summary in (("before", probe["summary"]), ("after", after)):
-            value = float(np.average(summary[key], weights=probe["weights"]))
-            if not math.isfinite(value):
-                raise ApiError("Invalid verification measurement.", "VERIFICATION_INVALID")
-            result[name + "_" + stage] = round(value, 4)
-    result["colour_worsened"] = result["colour_after"] > result["colour_before"] + 0.5
-    return result, after
-
-
-def _verification_fit_and_holdout(probe, pixels):
-    """Disjoint spatial sets, consistent even where measurement zones overlap."""
-    fit_rows, control_rows, control_indices = [], [], []
-    sample_size = probe.get("samples_per_row", PIXEL_PROBE_SAMPLES)
-    groups = np.asarray(pixels).reshape(-1, probe.get("samples_per_row", PIXEL_PROBE_SAMPLES), 3)
-    for i, (row, group) in enumerate(zip(probe["rows"], groups)):
-        positions = np.asarray(row["positions"])
-        # Padding is only a storage detail: partition unique physical points.
-        _, unique_indices = np.unique(positions, return_index=True)
-        positions = positions[unique_indices]
-        hashed = ((positions.astype(np.uint64) + int(row["face_index"]) * 65537) * 2654435761) >> 16
-        fit_indices = unique_indices[np.flatnonzero((hashed & 1) == 0)]
-        control_indices_local = unique_indices[np.flatnonzero((hashed & 1) != 0)]
-        if min(len(fit_indices), len(control_indices_local)) < 4:
-            continue
-        repeated_control = control_indices_local[
-            np.linspace(0, len(control_indices_local) - 1, sample_size).round().astype(int)]
-        for chosen, destination in ((fit_indices, fit_rows), (repeated_control, control_rows)):
-            sample = group[chosen]
-            target = dict(row["target"])
-            target.update(dict(zip(("r", "g", "b"), map(float, np.median(sample, axis=0)))))
-            target.pop("mean_lab", None)
-            target["pixel_sample"] = sample.tolist()
-            item = dict(row, target=target)
-            destination.append(item)
-        control_indices.extend((i * sample_size + repeated_control).tolist())
-    control = _prepare_pixel_probe(control_rows, sample_size)
-    return fit_rows, control, np.asarray(control_indices, dtype=int)
-
-
-def _verification_candidate_is_better(job, pixels, collateral):
-    """Identical gates for a predicted residual and its actual Photoshop render."""
-    probe = job["probe"]
-    before = job["baseline_summary"]
-    after = _pixel_probe_summary(probe, pixels)
-    safe, stats = _pixel_probe_error_check(
-        probe, before["colour_errors"], after["colour_errors"], (0.0, 0.65, 0.12, 0.12)
-    )
-    gain_floor = max(0.10, min(0.25, 0.015 * stats["before"]))
-    if not safe or stats["gain"] < gain_floor:
-        return False, stats
-    if float(np.average(after["full_errors"] - before["full_errors"], weights=probe["weights"])) > 0.05:
-        return False, stats
-    # A gain on one face must not mask deterioration on another selected face.
-    face_ids = np.asarray([row["face_index"] for row in probe["rows"]])
-    for face_id in np.unique(face_ids):
-        mask = face_ids == face_id
-        if float(np.average(after["colour_errors"][mask] - before["colour_errors"][mask],
-                            weights=probe["weights"][mask])) > 0.12:
-            return False, stats
-    control = job["holdout_probe"]
-    if control is None:
-        return False, stats
-    control_after = _pixel_probe_summary(control, pixels[job["holdout_indices"]])
-    control_safe, control_stats = _pixel_probe_error_check(
-        control, control["summary"]["colour_errors"], control_after["colour_errors"],
-        (0.0, 0.65, 0.12, 0.12),
-    )
-    if not control_safe or control_stats["gain"] < 0.08:
-        return False, stats
-    baseline_probe = _pixel_probe_rebase(probe, job["baseline_pixels"])
-    if not _pixel_probe_check(baseline_probe, pixels, "skin", 0.0, summary=after)["safe"]:
-        return False, stats
-    guard = job["identity_guard"]
-    original_severity = _skin_identity_check(guard, job["baseline_pixels"])["severity"]
-    if _skin_identity_check(guard, pixels)["severity"] > max(1.0, original_severity) + 0.015:
-        return False, stats
-    before_collateral = job["baseline_collateral"]
-    if len(before_collateral):
-        if not _global_stage_pixel_safety(before_collateral, collateral)["safe"]:
-            return False, stats
-        lab0 = _lab_array_from_rgb(before_collateral)
-        lab1 = _lab_array_from_rgb(collateral)
-        movement = np.linalg.norm(lab1 - lab0, axis=1)
-        # This is a local final polish, not another global colour match.
-        if float(np.percentile(movement, 99)) > 2.6 or float(np.max(movement)) > 5.0:
-            return False, stats
-    return True, stats
-
-
-def _propose_render_refinement(job, pixels, collateral):
-    rows, control, indices = _verification_fit_and_holdout(job["probe"], pixels)
-    job["holdout_probe"], job["holdout_indices"] = control, indices
-    if len(rows) < 6 or control is None:
-        return None
-    lut = _build_residual_refinement_lut(rows)
-    if lut is None:
-        return None
-    bias = job["protection_bias"]
-    maximum = _lerp(0.55, 1.0, _accuracy_profile_mix(bias))
-    if bias > 0:
-        maximum *= _lerp(1.0, 0.40, _normalized_percent_bias(bias))
-    best = None
-    # Bake each trial amount into the LUT so geometry checks and exported
-    # opacity refer to the same payload. All computation stays on small arrays.
-    for amount in np.linspace(maximum / 4.0, maximum, 4):
-        candidate = _build_accuracy_endpoint_lut(lut, float(amount))
-        output = _apply_color_lut_array(pixels, candidate, 1.0)
-        collateral_output = _apply_color_lut_array(collateral, candidate, 1.0)
-        safe, stats = _verification_candidate_is_better(job, output, collateral_output)
-        if not safe:
-            continue
-        if not _lut_geometry_is_safe(_lut_geometry_stats(candidate, 1.0), 0.0):
-            continue
-        if best is None or stats["after"] < best[0] - 0.02:
-            best = (stats["after"], candidate, float(amount))
-    if best is None:
-        return None
-    _, candidate, amount = best
-    detail = _lut_detailed_geometry_stats(candidate, [(1.0, 0.0)])
-    if not _lut_detailed_geometry_is_safe(detail, 0.0):
-        return None
-    info = {"_pending_lut": candidate, "opacity": 100.0, "amount": amount,
-            "profile_grid": int(candidate["size"])}
-    _export_match_result_assets({"skin_lut": info})
-    return info
-
-
-def command_verify_result(message):
-    _prune_verification_jobs()
-    token = str(message.get("token") or "")
-    job = _VERIFICATION_JOBS.get(token)
-    if job is None:
-        raise ApiError("Verification expired or already completed.", "VERIFICATION_EXPIRED")
-    try:
-        image = imread_analysis_unicode(str(message.get("image_path") or ""), job["preview_size"])
-        if image.shape != job["shape"]:
-            raise ApiError("Preview dimensions changed during verification.", "VERIFICATION_SIZE")
-        patches = [cv2.cvtColor(canonical_face_patch(image, face)[0], cv2.COLOR_BGR2RGB).reshape(-1, 3)
-                   for face in job["faces"]]
-        probe = job["probe"]
-        pixels = np.concatenate([patches[row["face_index"]][row["positions"]] for row in probe["rows"]])
-        collateral = cv2.cvtColor(image, cv2.COLOR_BGR2RGB).reshape(-1, 3)[job["collateral_positions"]]
-        result, summary = _verification_measurement(probe, pixels)
-        if job["stage"] == "baseline":
-            job.update(baseline_pixels=pixels, baseline_collateral=collateral,
-                       baseline_result=result, baseline_summary=summary)
-            info = _propose_render_refinement(job, pixels, collateral)
-            if info is None:
-                _discard_verification_job(token)
-                return dict(result, refinement=None, refined=False)
-            job["stage"] = "candidate"
-            job["refinement"] = info
-            return dict(result, refinement=info, refined=False)
-        accepted, stats = _verification_candidate_is_better(job, pixels, collateral)
-        # Return measurements of the state that JSX must keep. The original
-        # measured correction is the rollback target, never a prediction.
-        chosen = result if accepted else job["baseline_result"]
-        response = dict(chosen, accepted=bool(accepted), refined=bool(accepted),
-                        refinement_gain=round(float(stats["gain"]), 4), refinement=None)
-        _discard_verification_job(token)
-        return response
-    except Exception:
-        _discard_verification_job(token)
-        raise
-
-
 def command_match(message: Dict[str, Any]) -> Dict[str, Any]:
     image_path = str(message.get("image_path") or "")
     preset_folder = str(message.get("preset_folder") or "")
@@ -12324,12 +12071,10 @@ def command_match(message: Dict[str, Any]) -> Dict[str, Any]:
 
     path, preset = resolve_preset(preset_folder, preset_id, preset_path)
     image = imread_analysis_unicode(image_path, preview_size)
-    verify_result = message.get("verify_result") is True
     target_model = analyze_face(
         image,
         face_selection_mode,
         independent_validation=True,
-        capture_geometry=verify_result,
     )
     target_quality = evaluate_reference_quality(target_model)
     if bool((target_model.get("quality") or {}).get(
@@ -12459,20 +12204,7 @@ def command_match(message: Dict[str, Any]) -> Dict[str, Any]:
         for item in scored_hypotheses
     ]
 
-    verification_token = None
-    verification_error = None
-    if verify_result:
-        try:
-            verification_token = _prepare_render_verification(
-                image, target_model["_verification_faces"], selected["model"], preview_size,
-                protection_bias=protection_bias,
-                distribution_map=selected["datasets"].get("distribution_map"))
-        except Exception as exc:
-            verification_error = str(exc)
-
     return {
-        "verification_token": verification_token,
-        "verification_error": verification_error,
         "preset": preset_summary(path, preset),
         "wb_curves": result.get("wb_curves"),
         "wb_opacity": result.get("wb_opacity", 0.0),
@@ -12500,6 +12232,7 @@ def handle_command(command: Dict[str, Any]) -> None:
         if command_type == "ping":
             detector_name, yunet_ready = _detector_status()
             result = {
+                "app": APP_NAME,
                 "version": VERSION,
                 "protocol": API_PROTOCOL,
                 "python": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
@@ -12525,10 +12258,6 @@ def handle_command(command: Dict[str, Any]) -> None:
             result = command_series_reset(message)
         elif command_type == "match":
             result = command_match(message)
-        elif command_type == "verify_result":
-            result = command_verify_result(message)
-        elif command_type == "finish_verification":
-            result = command_finish_verification(message)
         elif command_type == "shutdown":
             result = {"stopping": True}
             _STOP.set()
@@ -12558,45 +12287,64 @@ def idle_watcher() -> None:
             return
 
 
+def _acquire_server_lock():
+    """OS-managed lock: process exit releases it even after a crash."""
+    handle = (RUNTIME_ROOT / "server.lock").open("a+b")
+    try:
+        if handle.seek(0, os.SEEK_END) == 0:
+            handle.write(b"0")
+            handle.flush()
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return handle
+    except OSError:
+        handle.close()
+        return None
+
+
 def start_server() -> None:
-    cleanup_stale_temp_payloads()
-    if (sys.version_info.major, sys.version_info.minor) not in SUPPORTED_PYTHON:
-        write_startup_status(
-            "error",
-            f"Unsupported private Python {sys.version_info.major}.{sys.version_info.minor}. Run install_runtime.bat again.",
-        )
-        return
-    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    ownership = None
+    server = None
+    bound = False
     try:
-        server.bind((API_HOST, API_RECEIVE_PORT))
-    except OSError as exc:
-        write_startup_status("error", f"Could not open local API port {API_RECEIVE_PORT}: {exc}")
+        ownership = _acquire_server_lock()
+        if ownership is None:
+            return
+        if (sys.version_info.major, sys.version_info.minor) not in SUPPORTED_PYTHON:
+            write_startup_status("error", "Unsupported private Python. Run install_runtime.bat again.")
+            return
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        if os.name == "nt":
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
-            server.close()
-        except OSError:
-            pass
-        return
-    server.listen(8)
-    server.settimeout(1.0)
-    detector_name, yunet_ready = _detector_status()
-    if not yunet_ready:
-        _get_haar_cascade()
-    write_startup_status(
-        "ready",
-        "Face Color Match Python API is ready",
-        opencv=str(cv2.__version__),
-        numpy=str(np.__version__),
-        detector=detector_name,
-    )
-    _write_log(
-        f"{APP_NAME} {VERSION} started; Python {sys.version.split()[0]}, "
-        f"OpenCV {cv2.__version__}, NumPy {np.__version__}, "
-        f"detector={'YuNet' if yunet_ready else 'Haar fallback'}"
-    )
-    watcher = threading.Thread(target=idle_watcher, name="IdleWatcher", daemon=True)
-    watcher.start()
-    try:
+            server.bind((API_HOST, API_RECEIVE_PORT))
+            bound = True
+        except OSError as exc:
+            write_startup_status("error", f"Could not open local API port {API_RECEIVE_PORT}: {exc}")
+            return
+        # Only the owner of the API port may remove abandoned payloads.
+        cleanup_stale_temp_payloads()
+        write_startup_status("starting", "Loading face detection model")
+        detector_name, yunet_ready = _detector_status()
+        if not yunet_ready:
+            _get_haar_cascade()
+        # A TCP connection is accepted only after model initialization.
+        server.listen(8)
+        server.settimeout(1.0)
+        write_startup_status(
+            "ready", "Face Color Match Python API is ready",
+            opencv=str(cv2.__version__), numpy=str(np.__version__), detector=detector_name,
+        )
+        _write_log(f"{APP_NAME} {VERSION} started; Python {sys.version.split()[0]}, detector={detector_name}")
+        watcher = threading.Thread(target=idle_watcher, name="IdleWatcher", daemon=True)
+        watcher.start()
         while not _STOP.is_set():
             try:
                 conn, _ = server.accept()
@@ -12636,13 +12384,20 @@ def start_server() -> None:
                     conn.close()
                 except OSError:
                     pass
+    except Exception:
+        log_exception("Fatal server error")
+        write_startup_status("error", "Fatal Python server error. See log file.")
+        raise
     finally:
-        try:
+        if server is not None:
             server.close()
-        except OSError:
-            pass
-        _write_log(f"{APP_NAME} stopped")
-        cleanup_clean_shutdown_files()
+        if bound:
+            _write_log(f"{APP_NAME} stopped")
+            # Retain errors for JSX to report; clear normal shutdown status.
+            if _STOP.is_set():
+                cleanup_clean_shutdown_files()
+        if ownership is not None:
+            ownership.close()
 
 
 def run_self_test() -> int:
@@ -12672,5 +12427,4 @@ if __name__ == "__main__":
     try:
         start_server()
     except Exception:
-        log_exception("Fatal server error")
-        write_startup_status("error", "Fatal Python server error. See log file.")
+        raise SystemExit(1)

@@ -15,7 +15,6 @@
             /faceSelectionMode [(face selection mode) /string]
             /layerName [(layer name) /string]
             /skipNoFace [(skip if no face) /boolean]
-            /verifyResult [(verify rendered result) /boolean]
         >>]
     >>
  >> ]]></terminology>
@@ -37,16 +36,14 @@ function faceColorMatchApplyHistory() {
 (function () {
     var APP = {
             name: "Face Color Match",
-            version: "0.22.30",
+            version: "0.22.34",
             apiFile: "face-color-api",
             apiHost: "127.0.0.1",
             apiPortSend: 42971,
             apiPortListen: 42972,
             apiProtocol: 1,
             settingsFile: "Face Color Match settings.json",
-            startupFile: "face-color-match-startup.json",
-            launchFile: "face-color-match-launch.json",
-            logFile: "face-color-match.log"
+            startupFile: "face-color-match-startup.json"
         },
         c2t = charIDToTypeID,
         s2t = stringIDToTypeID,
@@ -630,10 +627,7 @@ function faceColorMatchApplyHistory() {
         var temp = cloneObject(cfg.data),
             w = ui.createDialog(str.settings),
             pGeneral = w.add("panel{orientation:'column',alignChildren:['fill','top'],spacing:7,margins:10}"),
-            folderRow = pGeneral.add("group{orientation:'row',alignChildren:['left','center'],spacing:5}"),
-            folderLabel = folderRow.add("statictext", undefined, str.presetFolder),
-            folderEdit = folderRow.add("edittext", undefined, normalizeFolderPath(temp.presetFolder)),
-            folderButton = folderRow.add("button", undefined, "..."),
+            folderButton = pGeneral.add("button", undefined, str.openPresetFolder),
             previewRow = pGeneral.add("group{orientation:'row',alignChildren:['left','center'],spacing:5}"),
             previewLabel = previewRow.add("statictext", undefined, str.previewSize),
             previewEdit = previewRow.add("edittext", undefined, String(temp.previewSize)),
@@ -645,7 +639,6 @@ function faceColorMatchApplyHistory() {
             seriesStatusText = seriesStatusRow.add("statictext", undefined, str.seriesStatusLoading),
             resetSeries = pSeries.add("button", undefined, str.resetSeries),
             skip = pGeneral.add("checkbox", undefined, str.skipNoFace),
-            verify = pGeneral.add("checkbox", undefined, str.verifyResult),
             layerRow = pGeneral.add("group{orientation:'row',alignChildren:['left','center'],spacing:5}"),
             layerLabel = layerRow.add("statictext", undefined, str.layerName),
             layerEdit = layerRow.add("edittext", undefined, temp.layerName),
@@ -656,11 +649,9 @@ function faceColorMatchApplyHistory() {
         pGeneral.text = str.general;
         pSeries.text = str.seriesPanel;
         var lw = 165;
-        ui.setFixedWidth(folderLabel, lw);
         ui.setFixedWidth(previewLabel, lw);
         ui.setFixedWidth(layerLabel, lw);
-        ui.setFixedWidth(folderEdit, 270);
-        ui.setFixedWidth(folderButton, 30);
+        folderButton.alignment = ["fill", "center"];
         ui.setFixedWidth(previewEdit, 80);
         ui.setFixedWidth(layerEdit, 220);
         ui.setFixedWidth(seriesStatusLabel, 110);
@@ -672,8 +663,6 @@ function faceColorMatchApplyHistory() {
         seriesByFolder.helpTip = str.seriesByFolderHelp;
         resetSeries.helpTip = str.resetSeriesHelp;
         skip.value = !!temp.skipNoFace;
-        verify.value = !!temp.verifyResult;
-        verify.helpTip = str.verifyHelp;
 
         function seriesContextForSettings() {
             return currentSeriesContext({
@@ -722,25 +711,19 @@ function faceColorMatchApplyHistory() {
         refreshSeriesControls();
 
         folderButton.onClick = function () {
-            var baseFolder = new Folder(folderEdit.text),
-                selected = baseFolder.exists
-                    ? baseFolder.selectDlg(str.selectPresetFolder)
-                    : Folder.selectDialog(str.selectPresetFolder);
-            if (selected) folderEdit.text = selected.fsName;
+            var folder = new Folder(runtimeFolder().fsName + "/presets");
+            if (!ensureFolder(folder) || !folder.execute())
+                alert(str.settingsWriteError + "\n" + folder.fsName, APP.name, true);
         };
 
         ok.onClick = function () {
-            var folder = trim(folderEdit.text),
-                preview = parseInt(previewEdit.text, 10),
+            var preview = parseInt(previewEdit.text, 10),
                 layer = trim(layerEdit.text);
-            if (!folder) { alert(str.folderRequired, APP.name, true); return; }
             if (isNaN(preview)) preview = 1400;
             preview = Math.max(640, Math.min(3000, preview));
 
-            temp.presetFolder = normalizeFolderPath(folder);
             temp.previewSize = preview;
             temp.skipNoFace = !!skip.value;
-            temp.verifyResult = !!verify.value;
             temp.useSeriesConsensus = !!useSeries.value;
             temp.seriesByFolder = !!seriesByFolder.value;
             temp.layerName = layer || "Face Color Match";
@@ -802,89 +785,7 @@ function faceColorMatchApplyHistory() {
             throw e;
         }
         if (!result) throw new Error(str.invalidCurveResult);
-        var group = applyMatchResultInHistory(result, layerTitle(result), cfg.data.strength);
-        if (!cfg.data.verifyResult || !group || Number(cfg.data.strength) <= 0) {
-            if (result.verification_token) try { api.finishVerification(result.verification_token); } catch (_) { }
-            return;
-        }
-        var trialLayer = null, keepTrial = false, refinementInfo = null;
-        try {
-            if (!result.verification_token) throw new Error(result.verification_error || str.verifyFailed);
-            var measured = (showProgress ? ui.progress : function (_title, fn) { return fn(function () { }); })(str.verifyResult, function (setProgress) {
-                setProgress(str.verifyMeasure, 10);
-                var initial = withPreview(function (file) {
-                    return api.verifyResult(file.fsName, result.verification_token);
-                });
-                refinementInfo = initial.refinement;
-                if (!refinementInfo) return initial;
-                setProgress(str.verifyRefine, 45);
-                trialLayer = applyRenderRefinementInHistory(refinementInfo, group);
-                setProgress(str.verifyConfirm, 65);
-                var checked = withPreview(function (file) {
-                    return api.verifyResult(file.fsName, result.verification_token);
-                });
-                if (typeof checked.accepted != "boolean") throw new Error(str.verifyFailed);
-                if (checked.accepted) {
-                    keepTrial = true;
-                    checked.refinement_before = initial.colour_after;
-                } else {
-                    trialLayer.remove();
-                    trialLayer = null;
-                }
-                setProgress(str.verifyConfirm, 100);
-                return checked;
-            });
-            group.name = group.name + " [PS ΔEc " + oneDecimal(measured.colour_before) + "→" +
-                (measured.refined ? oneDecimal(measured.refinement_before) + "→" : "") +
-                oneDecimal(measured.colour_after) + (measured.colour_worsened ? " !" : "") + "]";
-        } catch (e) {
-            try { group.name = group.name + " [" + str.verifyFailed + "]"; } catch (_) { }
-            throw e;
-        } finally {
-            // A trial is kept only after the actual second render is accepted.
-            // Errors/cancellation also remove it, preserving the measured base.
-            try {
-                if (trialLayer && !keepTrial) trialLayer.remove();
-            } finally {
-                removeLutTempFiles(refinementInfo);
-                if (result.verification_token) try { api.finishVerification(result.verification_token); } catch (_) { }
-                try { app.activeDocument.activeLayer = group; } catch (_) { }
-            }
-        }
-    }
-
-    function applyRenderRefinementInHistory(info, group) {
-        var doc = app.activeDocument, layer = null, selection = null,
-            center = captureDocumentCenter();
-        faceColorMatchHistoryCallback = function () {
-            try {
-                selection = storeSelectionForAdjustmentLayers(doc);
-                doc.activeLayer = group;
-                layer = createColorLookupLayer(
-                    String(info.path), String(info.profile_path || ""),
-                    str.refinementLayer, Number(info.opacity), group
-                ).layer;
-                // Refinement is measured on the complete WB/Skin/Neutral/Tone
-                // stack, so its layer must be the top child of the same group.
-                if (group.layers.length > 1 && group.layers[0].id != layer.id)
-                    layer.move(group.layers[0], ElementPlacement.PLACEBEFORE);
-            } catch (e) {
-                if (layer) layer.remove();
-                layer = null;
-                throw e;
-            } finally {
-                restoreStoredSelection(doc, selection);
-            }
-        };
-        try {
-            doc.suspendHistory(str.verifyRefine, "faceColorMatchApplyHistory()");
-            if (!layer) throw new Error(str.verifyFailed);
-            return layer;
-        } finally {
-            faceColorMatchHistoryCallback = null;
-            removeLutTempFiles(info);
-            restoreDocumentCenter(center);
-        }
+        applyMatchResultInHistory(result, layerTitle(result), cfg.data.strength);
     }
 
     function applyMatchResultInHistory(result, groupName, opacity) {
@@ -1065,7 +966,7 @@ function faceColorMatchApplyHistory() {
             originalDocumentCenter = captureDocumentCenter(),
             operationError = null,
             restoreError = null,
-            file = new File(Folder.temp.fsName + "/face-color-match-" + (new Date()).getTime() + "-" + Math.floor(Math.random() * 1000000) + ".jpg");
+            file = new File(runtimeTempFolder().fsName + "/face-color-match-" + (new Date()).getTime() + "-" + Math.floor(Math.random() * 1000000) + ".jpg");
         try {
             var limit = Math.max(640, Math.min(3000, Number(maxSize) || 1400)),
                 width = Number(original.width.as("px")),
@@ -1433,36 +1334,57 @@ function faceColorMatchApplyHistory() {
     // ---
     // ЛОКАЛЬНЫЙ PYTHON API
     // ---
+    function runtimeFolder() {
+        var local = $.getenv("LOCALAPPDATA");
+        if (!local) throw new Error("LOCALAPPDATA is unavailable.");
+        return new Folder(local + "/JazzyScripts/FaceColorMatchRuntime/venv");
+    }
+
+    function runtimeTempFolder() {
+        var folder = new Folder(runtimeFolder().fsName + "/tmp");
+        if (!ensureFolder(folder)) throw new Error(str.settingsWriteError + "\n" + folder.fsName);
+        return folder;
+    }
+
     function BridgeApi() {
         var self = this;
         function runtimeFiles() {
-            var local = $.getenv("LOCALAPPDATA");
-            if (!local) throw new Error("LOCALAPPDATA is unavailable.");
-            var root = local + "/JazzyScripts/FaceColorMatchRuntime";
+            var root = runtimeFolder().fsName;
             return {
                 root: root,
-                python: new File(root + "/venv/Scripts/pythonw.exe"),
+                python: new File(root + "/Scripts/pythonw.exe"),
                 launcher: new File(root + "/launcher.vbs"),
                 marker: new File(root + "/runtime_version.txt"),
-                model: new File(root + "/venv/models/face_detection_yunet_2023mar.onnx")
+                model: new File(root + "/models/face_detection_yunet_2023mar.onnx"),
+                server: new File(root + "/" + APP.apiFile + ".pyw")
             };
         }
         function runtimeReady() {
             var r = runtimeFiles();
-            return r.python.exists && r.launcher.exists && r.marker.exists && r.model.exists;
+            if (!(r.python.exists && r.launcher.exists && r.marker.exists && r.model.exists && r.server.exists)) return false;
+            try { return trim(readTextFile(r.marker)) == APP.version; }
+            catch (_) { return false; }
         }
         function findInstaller() {
             var folder = (new File($.fileName)).parent,
-                direct = new File(folder.fsName + "/install_runtime.bat"),
-                parent = new File(folder.parent.fsName + "/install_runtime.bat");
-            if (direct.exists) return direct;
-            if (parent.exists) return parent;
+                candidates = [new File(folder.fsName + "/install_runtime.bat"),
+                              new File(folder.parent.fsName + "/install_runtime.bat"),
+                              new File(runtimeFolder().fsName + "/install_runtime.bat")], i;
+            for (i = 0; i < candidates.length; i++) {
+                if (!candidates[i].exists) continue;
+                try {
+                    if (readTextFile(candidates[i]).indexOf('set "SCRIPT_VERSION=' + APP.version + '"') >= 0)
+                        return candidates[i];
+                } catch (_) { }
+            }
             return null;
         }
         function ensureRuntime() {
             if (runtimeReady()) return;
             var installer = findInstaller();
             if (!installer) throw new Error(str.runtimeInstallRequired);
+            if (readTextFile(installer).indexOf('set "SCRIPT_VERSION=' + APP.version + '"') < 0)
+                throw new Error(str.runtimeInstallRequired);
             if (!installer.execute()) throw new Error(str.runtimeInstallLaunchFailed);
             var w = new Window("palette", str.runtimeInstallWaitTitle),
                 label = w.add("statictext", undefined, str.runtimeInstallWait),
@@ -1490,6 +1412,7 @@ function faceColorMatchApplyHistory() {
                 catch (e) {
                     throw new Error(str.apiPortBusy + " " + APP.apiPortSend + "\n" + errorText(e));
                 }
+                if (!isOwnServer(runningInfo)) throw new Error(str.apiPortBusy + " " + APP.apiPortSend);
                 if (runningInfo && String(runningInfo.version || "") == String(APP.version)) {
                     validatePing(runningInfo);
                     clearBridgeTempFiles();
@@ -1499,14 +1422,13 @@ function faceColorMatchApplyHistory() {
             }
 
             return ui.progress(str.progressStartServer, function (setProgress) {
-                var stopDeadline, startTime, deadline, last, elapsed, value, pythonFile, runtime,
+                var stopDeadline, startTime, deadline, last, elapsed, value, runtime,
                     stopTimeout = 15000, shutdownError = "";
                 // Resolve the installed replacement before stopping a working server.
                 setProgress(str.progressPrepareServer, 4);
-                pythonFile = findPythonModule();
-                if (!pythonFile) throw new Error(str.pythonMissing);
                 ensureRuntime();
                 runtime = runtimeFiles();
+                if (!runtime.server.exists) throw new Error(str.pythonMissing);
 
                 if (restartOldServer) {
                     setProgress(str.progressRestartServer, 8);
@@ -1527,7 +1449,6 @@ function faceColorMatchApplyHistory() {
 
                 setProgress(str.progressPrepareServer, 22);
                 clearStartupStatus();
-                $.setenv("FACE_COLOR_MATCH_SERVER", pythonFile.fsName);
 
                 setProgress(str.progressLaunchPython, 30);
                 if (!runtime.launcher.execute())
@@ -1614,7 +1535,6 @@ function faceColorMatchApplyHistory() {
                 series_enabled: seriesContext.enabled !== false,
                 series_key: String(seriesContext.seriesKey || ""),
                 series_document_key: String(seriesContext.documentKey || ""),
-                verify_result: !!data.verifyResult && Number(data.strength) > 0,
                 preset_folder: data.presetFolder,
                 preset_id: data.selectedPresetId,
                 preview_size: parseInt(data.previewSize, 10) || 1400,
@@ -1627,23 +1547,22 @@ function faceColorMatchApplyHistory() {
             // than timing out while the local server is still working normally.
             }, 180000);
         };
-        this.verifyResult = function (imagePath, token) {
-            return call("verify_result", { image_path: imagePath, token: token }, 45000);
-        };
-        this.finishVerification = function (token) {
-            return call("finish_verification", { token: token }, 2000);
-        };
         function call(type, message, timeout) {
             var requestId = makeRequestId(), listener = new Socket(), sender = null, answer = null, started = (new Date()).getTime();
             if (!listener.listen(APP.apiPortListen, "UTF-8")) throw new Error(str.listenerError + APP.apiPortListen);
             try {
                 sender = new Socket();
+                sender.timeout = 3;
                 if (!sender.open(APP.apiHost + ":" + APP.apiPortSend, "UTF-8")) throw new Error(str.pythonConnection);
-                try { sender.writeln(jsonStringify({ protocol: APP.apiProtocol, request_id: requestId, type: type, message: message || {} })); }
+                try {
+                    if (!sender.writeln(jsonStringify({ protocol: APP.apiProtocol, request_id: requestId, type: type, message: message || {} })))
+                        throw new Error(str.pythonConnection);
+                }
                 finally { try { sender.close(); } catch (_) { } }
                 while ((new Date()).getTime() - started < timeout) {
                     var connection = listener.poll();
                     if (connection != null) {
+                        connection.timeout = 2;
                         try { answer = jsonParse(connection.readln()); }
                         finally { try { connection.close(); } catch (_) { } }
                         if (answer && String(answer.request_id || "") != requestId) { answer = null; continue; }
@@ -1664,53 +1583,47 @@ function faceColorMatchApplyHistory() {
             if (answer.type != "answer") throw new Error(str.apiError);
             return answer.message;
         }
+        function isOwnServer(info) {
+            if (!info || Number(info.protocol) != APP.apiProtocol) return false;
+            if (info.app !== undefined && String(info.app) != APP.name) return false;
+            var model = String(info.yunet_model || "").split("\\").join("/");
+            return model.substring(model.lastIndexOf("/") + 1) == "face_detection_yunet_2023mar.onnx";
+        }
         function validatePing(info) {
-            if (!info || Number(info.protocol) != APP.apiProtocol) throw new Error(str.protocolMismatch);
+            if (!isOwnServer(info)) throw new Error(str.protocolMismatch);
             if (String(info.version || "") != String(APP.version)) throw new Error(str.serverVersionMismatch + " " + String(info.version || "?") + " / " + APP.version);
             var py = String(info.python || ""),
                 match = py.match(/^3\.11\./);
             if (!match) throw new Error(str.unsupportedPython + " " + py);
         }
         function clearStartupStatus() {
-            var f = new File(Folder.temp.fsName + "/" + APP.startupFile);
+            var f = new File(runtimeTempFolder().fsName + "/" + APP.startupFile);
             if (f.exists) try { f.remove(); } catch (_) { }
         }
         function clearBridgeTempFiles() {
             var names = [
                     APP.startupFile,
-                    APP.launchFile,
-                    APP.logFile,
-                    APP.startupFile + ".tmp",
-                    APP.launchFile + ".tmp"
+                    APP.startupFile + ".tmp"
                 ],
                 i, f;
             for (i = 0; i < names.length; i++) {
                 try {
-                    f = new File(Folder.temp.fsName + "/" + names[i]);
+                    f = new File(runtimeTempFolder().fsName + "/" + names[i]);
                     if (f.exists) f.remove();
                 } catch (_) { }
             }
         }
         function readStartupStatus() {
-            var f = new File(Folder.temp.fsName + "/" + APP.startupFile);
+            var f = new File(runtimeTempFolder().fsName + "/" + APP.startupFile);
             if (!f.exists) return null;
             try { return jsonParse(readTextFile(f)); } catch (_) { return null; }
         }
-        function findPythonModule() {
-            var base = (new File($.fileName)).parent,
-                candidates = [
-                    new File(base.fsName + "/" + APP.apiFile + ".pyw"),
-                    new File(base.fsName + "/" + APP.apiFile + ".py"),
-                    new File(base.fsName + "/lib/" + APP.apiFile + ".pyw"),
-                    new File(base.fsName + "/lib/" + APP.apiFile + ".py")
-                ], i;
-            for (i = 0; i < candidates.length; i++) if (candidates[i].exists) return candidates[i];
-            return null;
-        }
+
     }
 
     function checkConnection(host, port) {
         var s = new Socket();
+        s.timeout = 1;
         try { return s.open(host + ":" + port, "UTF-8"); }
         catch (_) { return false; }
         finally { try { s.close(); } catch (_) { } }
@@ -1738,7 +1651,6 @@ function faceColorMatchApplyHistory() {
                 neutralProtection: Math.max(0, Math.min(100, Math.round(Number(cfg.data.neutralProtection) || 0))),
                 faceSelectionMode: String(cfg.data.faceSelectionMode || "main"),
                 layerName: String(cfg.data.layerName || "Face Color Match"),
-                verifyResult: !!cfg.data.verifyResult,
                 skipNoFace: !!cfg.data.skipNoFace
             };
         }
@@ -1800,7 +1712,6 @@ function faceColorMatchApplyHistory() {
                 cfg.data.faceSelectionMode = String(values.faceSelectionMode || "main");
             if (values.layerName !== undefined)
                 cfg.data.layerName = String(values.layerName || "Face Color Match");
-            cfg.data.verifyResult = values.verifyResult === undefined ? false : !!values.verifyResult;
             if (values.skipNoFace !== undefined)
                 cfg.data.skipNoFace = !!values.skipNoFace;
         };
@@ -1966,20 +1877,18 @@ function faceColorMatchApplyHistory() {
         this.data = defaults();
 
         this.load = function () {
-            var file = settingsFile(),
-                loaded = null;
-
-            if (!file.exists) return;
-
-            try {
-                loaded = jsonParse(readTextFile(file));
-            } catch (_) {
-                return;
+            var file = settingsFile(), backup = new File(file.fsName + ".bak"),
+                legacy = new File(app.preferencesFolder + "/" + APP.settingsFile),
+                candidates = file.exists || backup.exists ? [file, backup] : [legacy],
+                loaded = null, i;
+            for (i = 0; i < candidates.length; i++) {
+                if (!candidates[i].exists) continue;
+                try { loaded = jsonParse(readTextFile(candidates[i])); break; }
+                catch (_) { loaded = null; }
             }
+            if (!loaded) return;
 
-            // No settings migration or compatibility layer. A settings file
-            // from another schema version is simply ignored and fresh defaults
-            // are used.
+            // Preserve supported preferences; unknown schema versions use defaults.
             if (
                 !loaded ||
                 typeof loaded != "object" ||
@@ -2011,7 +1920,9 @@ function faceColorMatchApplyHistory() {
                 loaded.skipNoFace === undefined
             ) return;
 
-            this.data = loaded;
+            var clean = defaults(), key;
+            for (key in clean) if (clean.hasOwnProperty(key) && loaded[key] !== undefined) clean[key] = loaded[key];
+            this.data = clean;
             normalize(this.data);
         };
 
@@ -2022,48 +1933,49 @@ function faceColorMatchApplyHistory() {
 
         this.ensurePresetFolder = function () {
             var previous = new Folder(this.data.presetFolder),
-                legacy = new Folder(app.preferencesFolder + "/Face Color Match Presets"),
-                destination = new Folder(defaultPresetFolder()),
-                migrate = sameFolder(previous, legacy),
-                folder = migrate ? destination : previous,
-                files, i, source, target;
-            if (!ensureFolder(folder))
-                throw new Error(str.settingsWriteError + "\n" + folder.fsName);
-            if (!migrate) return;
-
-            // Copy and verify before changing settings. Originals remain as a
-            // backup; a failed/partial copy can safely be retried next launch.
-            if (previous.exists) {
-                files = previous.getFiles(function (entry) {
-                    return entry instanceof File && /\.json$/i.test(entry.name);
-                });
-                for (i = 0; i < files.length; i++) {
-                    source = files[i];
-                    target = new File(folder.fsName + "/" + source.name);
-                    if (target.exists) {
-                        if (readTextFile(target) != readTextFile(source))
+                folder = new Folder(defaultPresetFolder()),
+                sources = [previous.exists && previous.fsName.replace(/\\/g, "/").toLowerCase() != folder.fsName.replace(/\\/g, "/").toLowerCase() ? previous :
+                    (new Folder(runtimeFolder().parent.fsName + "/presets").exists ?
+                        new Folder(runtimeFolder().parent.fsName + "/presets") :
+                        new Folder(app.preferencesFolder + "/Face Color Match Presets"))],
+                seen = {}, si, files, i, source, target, staged, key;
+            if (!ensureFolder(folder)) throw new Error(str.settingsWriteError + "\n" + folder.fsName);
+            // After a completed migration use only the installed preset folder.
+            // On first migration keep originals and verify each copy before saving.
+            if (!this.data.runtimeStorageInstalled) {
+                for (si = 0; si < sources.length; si++) {
+                    key = sources[si].fsName.replace(/\\/g, "/").toLowerCase();
+                    if (seen[key] || key == folder.fsName.replace(/\\/g, "/").toLowerCase() || !sources[si].exists) continue;
+                    seen[key] = true;
+                    files = sources[si].getFiles(function (entry) { return entry instanceof File && /\.json$/i.test(entry.name); });
+                    for (i = 0; i < files.length; i++) {
+                        source = files[i];
+                        target = new File(folder.fsName + "/" + source.name);
+                        if (target.exists && readTextFile(target) != readTextFile(source))
                             throw new Error(str.presetMoveConflict + "\n" + target.fsName);
-                    } else if (!source.copy(target.fsName)) {
-                        throw new Error(str.presetMoveFailed + "\n" + source.fsName);
+                        if (!target.exists) {
+                            staged = new File(target.fsName + ".new");
+                            try {
+                                if (!source.copy(staged.fsName) || readTextFile(staged) != readTextFile(source))
+                                    throw new Error(str.presetMoveFailed + "\n" + source.fsName);
+                                if (!staged.rename(target.name))
+                                    throw new Error(str.presetMoveFailed + "\n" + target.fsName);
+                            } finally {
+                                staged = new File(target.fsName + ".new");
+                                if (staged.exists) staged.remove();
+                            }
+                        }
                     }
-                    if (readTextFile(target) != readTextFile(source))
-                        throw new Error(str.presetMoveFailed + "\n" + target.fsName);
                 }
             }
             this.data.presetFolder = folder.fsName;
+            this.data.runtimeStorageInstalled = true;
             try { this.save(); }
-            catch (e) { this.data.presetFolder = previous.fsName; throw e; }
+            catch (e) { this.data.presetFolder = previous.fsName; this.data.runtimeStorageInstalled = false; throw e; }
         };
 
-        function sameFolder(a, b) {
-            return normalizeFolderPath(a.fsName).replace(/\\/g, "/").toLowerCase()
-                == normalizeFolderPath(b.fsName).replace(/\\/g, "/").toLowerCase();
-        }
-
         function defaultPresetFolder() {
-            var local = $.getenv("LOCALAPPDATA");
-            if (!local) throw new Error("LOCALAPPDATA is unavailable.");
-            return new Folder(local + "/JazzyScripts/FaceColorMatchRuntime/presets").fsName;
+            return new Folder(runtimeFolder().fsName + "/presets").fsName;
         }
 
         function defaults() {
@@ -2072,13 +1984,13 @@ function faceColorMatchApplyHistory() {
                 selectedPresetId: "",
                 previewSize: 1400,
                 settingsVersion: SETTINGS_VERSION,
+                runtimeStorageInstalled: false,
                 strength: 100,
                 toneTransfer: 100,
                 protectionBias: 0,
                 neutralProtection: 0,
                 faceSelectionMode: "main",
                 layerName: "Face Color Match",
-                verifyResult: false,
                 skipNoFace: false,
                 useSeriesConsensus: true,
                 seriesByFolder: true
@@ -2135,14 +2047,13 @@ function faceColorMatchApplyHistory() {
             if (d.faceSelectionMode != "central_average")
                 d.faceSelectionMode = "main";
             d.skipNoFace = !!d.skipNoFace;
-            d.verifyResult = !!d.verifyResult;
             d.useSeriesConsensus = d.useSeriesConsensus !== false;
             d.seriesByFolder = d.seriesByFolder !== false;
         }
 
         function settingsFile() {
             return new File(
-                app.preferencesFolder + "/" + APP.settingsFile
+                runtimeFolder().fsName + "/" + APP.settingsFile
             );
         }
     }
@@ -2208,17 +2119,10 @@ function faceColorMatchApplyHistory() {
                 progressMatch: "Выравнивание цвета...",
                 progressAnalyzeFace: "Анализ лица и расчёт коррекции...",
                 progressCreateCurves: "Создание корректирующих слоёв...",
-                presetFolder: "Папка пресетов",
+                openPresetFolder: "Открыть папку пресетов",
                 presetMoveConflict: "В новой папке уже есть другой файл с таким именем. Перенос образцов остановлен:",
                 presetMoveFailed: "Не удалось скопировать и проверить образец. Исходные файлы сохранены:",
                 previewSize: "Размер анализа, px",
-                verifyResult: "Проверять и доводить результат",
-                verifyHelp: "Повторный экспорт измеряет результат Photoshop на тех же участках кожи. При необходимости выполняется одна небольшая цветовая доводка и ещё один экспорт. Доводка остаётся только при подтверждённом улучшении; иначе исходная коррекция сохраняется. Сила группы не меняется. Медленнее; измерения показаны в названии группы.",
-                verifyMeasure: "Измерение результата Photoshop...",
-                verifyRefine: "Доводка цвета по результату Photoshop...",
-                verifyConfirm: "Проверка доводки Photoshop...",
-                refinementLayer: "Render Refinement",
-                verifyFailed: "Проверка не выполнена",
                 skipNoFace: "Пропускать изображение, если лицо не найдено",
                 layerName: "Имя слоя",
                 general: "Общие настройки",
@@ -2236,11 +2140,9 @@ function faceColorMatchApplyHistory() {
                 seriesStatusData: "%n кадров · влияние %p%",
                 resetSeries: "Сбросить текущую серию",
                 resetSeriesHelp: "Удалить накопленный WB-consensus текущей серии из памяти Python. Пресет и настройки не изменяются.",
-                selectPresetFolder: "Выберите папку пресетов",
-                folderRequired: "Укажите папку пресетов.",
                 noPresetSelected: "Не выбран пресет образца.",
                 invalidCurveResult: "Python вернул некорректный результат.",
-                pythonMissing: "Не найден face-color-api.pyw рядом со скриптом или в подпапке lib.",
+                pythonMissing: "Не найден установленный сервер внутри venv. Запустите установщик из нового архива.",
                 runtimeInstallRequired: "Не установлено автономное окружение Face Color Match. Запустите install_runtime.bat из архива скрипта.",
                 runtimeInstallLaunchFailed: "Не удалось запустить install_runtime.bat. Запустите его вручную из архива Face Color Match.",
                 runtimeInstallWait: "Завершите установку в открывшемся окне.",
@@ -2324,17 +2226,10 @@ function faceColorMatchApplyHistory() {
                 progressMatch: "Matching color...",
                 progressAnalyzeFace: "Analyzing face and fitting correction...",
                 progressCreateCurves: "Creating adjustment layers...",
-                presetFolder: "Preset folder",
+                openPresetFolder: "Open presets folder",
                 presetMoveConflict: "A different file with this name already exists in the new folder. Preset migration stopped:",
                 presetMoveFailed: "Could not copy and verify the preset. Original files were preserved:",
                 previewSize: "Analysis size, px",
-                verifyResult: "Verify and refine the result",
-                verifyHelp: "Re-export measures Photoshop output on the same skin samples. If useful, one small colour refinement is applied and exported again. It is kept only after measured improvement; otherwise the original correction is retained. Group strength is unchanged. Slower; measurements appear in the group name.",
-                verifyMeasure: "Measuring Photoshop output...",
-                verifyRefine: "Refining measured Photoshop colour...",
-                verifyConfirm: "Checking Photoshop refinement...",
-                refinementLayer: "Render Refinement",
-                verifyFailed: "Not verified",
                 skipNoFace: "Skip image when no face is found",
                 layerName: "Layer name",
                 general: "General settings",
@@ -2352,11 +2247,9 @@ function faceColorMatchApplyHistory() {
                 seriesStatusData: "%n frames · influence %p%",
                 resetSeries: "Reset current series",
                 resetSeriesHelp: "Remove the current series WB consensus from Python memory. Presets and settings are not changed.",
-                selectPresetFolder: "Select preset folder",
-                folderRequired: "Select a preset folder.",
                 noPresetSelected: "No reference preset is selected.",
                 invalidCurveResult: "Python returned an invalid result.",
-                pythonMissing: "face-color-api.pyw was not found next to the script or in the lib subfolder.",
+                pythonMissing: "The installed server was not found inside venv. Run the installer from the new archive.",
                 runtimeInstallRequired: "The private Face Color Match runtime is not installed. Run install_runtime.bat from the script package.",
                 runtimeInstallLaunchFailed: "Could not start install_runtime.bat. Run it manually from the Face Color Match package.",
                 runtimeInstallWait: "Finish the installation in the opened window.",
@@ -2428,12 +2321,29 @@ function faceColorMatchApplyHistory() {
         finally { try { file.close(); } catch (_) { } }
     }
     function writeTextFile(file, text) {
-        var parent = file.parent;
-        if (parent && !parent.exists) ensureFolder(parent);
-        file.encoding = "UTF8";
-        if (!file.open("w")) throw new Error("Could not write file:\n" + file.fsName);
-        try { if (file.write(text) === false) throw new Error("Could not write file:\n" + file.fsName); }
-        finally { try { file.close(); } catch (_) { } }
+        var path = file.fsName, parent = file.parent,
+            staged = new File(path + ".new"), backup = new File(path + ".bak"),
+            original = new File(path), moved = false;
+        if (parent && !ensureFolder(parent)) throw new Error("Could not create folder:\n" + parent.fsName);
+        staged.encoding = "UTF8";
+        if (!staged.open("w")) throw new Error("Could not write file:\n" + staged.fsName);
+        try { if (staged.write(text) === false) throw new Error("Could not write file:\n" + staged.fsName); }
+        finally { staged.close(); }
+        try {
+            if (readTextFile(staged) != text) throw new Error("Could not verify settings:\n" + path);
+            if (original.exists) {
+                if (backup.exists && !backup.remove()) throw new Error("Could not replace settings backup:\n" + backup.fsName);
+                if (!original.rename(backup.name)) throw new Error("Could not back up settings:\n" + path);
+                moved = true;
+            }
+            if (!staged.rename((new File(path)).name)) throw new Error("Could not activate settings:\n" + path);
+        } catch (e) {
+            if (moved && !(new File(path)).exists) (new File(path + ".bak")).rename((new File(path)).name);
+            throw e;
+        } finally {
+            staged = new File(path + ".new");
+            if (staged.exists) staged.remove();
+        }
     }
 
     function jsonParse(text) {

@@ -2,18 +2,20 @@
 setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0"
 
-set "INSTALLER_VERSION=1"
-set "SCRIPT_VERSION=0.22.30"
+set "INSTALLER_VERSION=3"
+set "SCRIPT_VERSION=0.22.34"
 set "RUNTIME=%LOCALAPPDATA%\JazzyScripts\FaceColorMatchRuntime"
-set "UV_DIR=%RUNTIME%\uv"
-set "UV_STAGE=%RUNTIME%\uv.new"
-set "UV=%UV_DIR%\uv.exe"
-set "PYTHON_DIR=%RUNTIME%\python"
 set "VENV=%RUNTIME%\venv"
-set "CACHE=%RUNTIME%\cache"
+set "UV_DIR=%VENV%\uv"
+set "UV_STAGE=%VENV%\uv.new"
+set "UV=%UV_DIR%\uv.exe"
+set "PYTHON_DIR=%VENV%\python"
+set "CACHE=%VENV%\cache"
 set "PY=%VENV%\Scripts\python.exe"
 set "MODELS=%VENV%\models"
 set "FACE_OUT=%MODELS%\face_detection_yunet_2023mar.onnx"
+set "PAYLOAD=%~dp0runtime-files"
+if not exist "%PAYLOAD%\face-color-api.pyw" set "PAYLOAD=%~dp0"
 
 set "PY_VERSION=3.11.16"
 set "NUMPY_VERSION=1.26.4"
@@ -29,11 +31,11 @@ set "UV_URL2=https://github.com/astral-sh/uv/releases/download/%UV_VERSION%/uv-x
 set "FACE_URL=https://github.com/opencv/opencv_zoo/raw/refs/heads/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
 set "FACE_URL2=https://huggingface.co/opencv/opencv_zoo/resolve/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
 
-set "DOWNLOAD_DIR=%TEMP%\FaceColorMatchRuntimeDownloads"
+set "DOWNLOAD_DIR=%VENV%\tmp\install"
 set "UV_ZIP_TMP=%DOWNLOAD_DIR%\uv-x86_64-pc-windows-msvc.zip"
 set "FACE_TMP=%DOWNLOAD_DIR%\face_detection_yunet_2023mar.onnx.download"
-set "LAUNCHER_TMP=%RUNTIME%\launcher.vbs.new"
-set "VERSION_TMP=%RUNTIME%\runtime_version.txt.new"
+set "LAUNCHER_TMP=%VENV%\launcher.vbs.new"
+set "VERSION_TMP=%VENV%\runtime_version.txt.new"
 
 set "CURL=%SystemRoot%\System32\curl.exe"
 if not exist "%CURL%" set "CURL=curl.exe"
@@ -52,7 +54,7 @@ echo ==============================================
 echo Face Color Match - private Python runtime
 echo Script: %SCRIPT_VERSION%
 echo Installer revision: %INSTALLER_VERSION%
-echo Runtime: %RUNTIME%
+echo Runtime: %VENV%
 echo CPython: %PY_VERSION% x64 via uv
 echo NumPy: %NUMPY_VERSION%
 echo OpenCV: %OPENCV_VERSION%
@@ -73,22 +75,22 @@ if errorlevel 2 set "PIP_INSECURE=1"
 
 echo.
 echo Preparing runtime folders...
-if exist "%RUNTIME%\runtime_version.txt" del /q "%RUNTIME%\runtime_version.txt" >nul 2>&1
-if not exist "%RUNTIME%" mkdir "%RUNTIME%" >nul 2>&1
+call :check_server_not_running
+if errorlevel 1 goto :failed
+if not exist "%VENV%" mkdir "%VENV%" >nul 2>&1
 if not exist "%PYTHON_DIR%" mkdir "%PYTHON_DIR%" >nul 2>&1
 if not exist "%DOWNLOAD_DIR%" mkdir "%DOWNLOAD_DIR%" >nul 2>&1
-if not exist "%RUNTIME%" (
-    echo [ERROR] Cannot create runtime folder: "%RUNTIME%".
+if not exist "%DOWNLOAD_DIR%" (
+    echo [ERROR] Cannot create runtime temporary folder: "%DOWNLOAD_DIR%".
     goto :failed
 )
+set "TEMP=%DOWNLOAD_DIR%"
+set "TMP=%DOWNLOAD_DIR%"
+if exist "%VENV%\runtime_version.txt" del /q "%VENV%\runtime_version.txt" >nul 2>&1
 
 call :ensure_uv
 if errorlevel 1 goto :failed
-
 call :ensure_python
-if errorlevel 1 goto :failed
-
-call :check_server_not_running
 if errorlevel 1 goto :failed
 
 call :ensure_packages
@@ -97,16 +99,19 @@ if errorlevel 1 goto :failed
 call :ensure_model
 if errorlevel 1 goto :failed
 
+"%PY%" "%PAYLOAD%\install_runtime_files.py" "%PAYLOAD%" "%VENV%" "%~f0"
+if errorlevel 1 goto :failed
+
 call :create_launcher
 if errorlevel 1 goto :failed
 
 call :self_test
 if errorlevel 1 goto :failed
-"%PY%" "%~dp0Photoshop-files\lib\face-color-api.pyw" --self-test
+"%PY%" "%VENV%\face-color-api.pyw" --self-test
 if errorlevel 1 goto :failed
 
-> "%VERSION_TMP%" echo %INSTALLER_VERSION%
-move /y "%VERSION_TMP%" "%RUNTIME%\runtime_version.txt" >nul 2>&1
+> "%VERSION_TMP%" echo %SCRIPT_VERSION%
+move /y "%VERSION_TMP%" "%VENV%\runtime_version.txt" >nul 2>&1
 if errorlevel 1 (
     echo [ERROR] Cannot write runtime_version.txt.
     goto :failed
@@ -118,16 +123,15 @@ echo.
 echo ==============================================
 echo Installation complete.
 echo ==============================================
-echo Runtime: %RUNTIME%
+echo Runtime: %VENV%
 echo.
 echo Photoshop Scripts folder should contain only:
 echo   Face Color Match.jsx
-echo   lib\face-color-api.pyw
 echo.
-echo The YuNet model and private Python are stored in:
-echo   %RUNTIME%
+echo All runtime files, settings and presets are stored in:
+echo   %VENV%
 echo.
-echo Copy the contents of the "Photoshop-files" folder into the
+echo Copy only "Photoshop-files\Face Color Match.jsx" into the
 echo Photoshop Presets\Scripts folder if you have not done so yet.
 echo Then restart Photoshop.
 echo.
@@ -158,8 +162,12 @@ if errorlevel 1 (
     echo [ERROR] tar.exe was not found. Windows 10/11 includes it.
     exit /b 1
 )
-if not exist "%~dp0Photoshop-files\lib\face-color-api.pyw" (
-    echo [ERROR] Photoshop-files\lib\face-color-api.pyw is missing from the package.
+if not exist "%PAYLOAD%\face-color-api.pyw" (
+    echo [ERROR] Runtime payload face-color-api.pyw is missing.
+    exit /b 1
+)
+if not exist "%PAYLOAD%\install_runtime_files.py" (
+    echo [ERROR] Runtime payload install_runtime_files.py is missing.
     exit /b 1
 )
 exit /b 0
@@ -218,46 +226,33 @@ if not exist "%UV%" (
 exit /b 0
 
 :ensure_python
-set "RECREATE_VENV=0"
 if exist "%PY%" (
-    "%PY%" -c "import sys,struct; raise SystemExit(0 if sys.version_info[:3]==(3,11,16) and struct.calcsize('P')==8 else 1)"
-    if errorlevel 1 set "RECREATE_VENV=1"
-)
-if "%RECREATE_VENV%"=="1" (
-    call :check_server_not_running
-    if errorlevel 1 exit /b 1
-    echo.
-    echo Existing venv is incompatible. Recreating it...
-    rmdir /s /q "%VENV%" >nul 2>&1
-    if exist "%VENV%" (
-        echo [ERROR] Cannot replace the existing venv. Close Photoshop and any Face Color Match Python process, then run the installer again.
-        exit /b 1
+    "%PY%" -c "import sys,struct,os; p=os.path.normcase(os.path.realpath(sys.base_prefix)); root=os.path.normcase(os.path.realpath(sys.argv[1])); ok=(sys.version_info[:3]==(3,11,16) and struct.calcsize('P')==8 and os.path.commonpath([p,root])==root); raise SystemExit(0 if ok else 1)" "%VENV%"
+    if not errorlevel 1 (
+        echo Existing private Python and venv OK.
+        exit /b 0
     )
 )
-
-if not exist "%PY%" (
-    echo.
-    echo Installing private CPython %PY_VERSION%...
-    "%UV%" python install %PY_VERSION% --managed-python --no-bin
-    if errorlevel 1 (
-        echo [ERROR] uv could not install CPython %PY_VERSION%.
-        exit /b 1
-    )
-
-    echo.
-    echo Creating isolated virtual environment...
-    "%UV%" venv "%VENV%" --python %PY_VERSION% --managed-python
-    if errorlevel 1 (
-        echo [ERROR] Failed to create the private virtual environment.
-        exit /b 1
-    )
+echo.
+echo Ensuring private CPython %PY_VERSION% inside venv...
+"%UV%" python install %PY_VERSION% --managed-python --no-bin
+if errorlevel 1 (
+    echo [ERROR] uv could not install CPython %PY_VERSION%.
+    exit /b 1
 )
 
+rem Preserve presets, settings, code, models and packages on repeated installs.
+rem The managed base Python is also inside venv; never clear this directory.
+"%UV%" venv "%VENV%" --python %PY_VERSION% --managed-python --allow-existing
+if errorlevel 1 (
+    echo [ERROR] Failed to create or refresh the private virtual environment.
+    exit /b 1
+)
 if not exist "%PY%" (
     echo [ERROR] Private Python was not created: "%PY%".
     exit /b 1
 )
-"%PY%" -c "import sys,struct; raise SystemExit(0 if sys.version_info[:3]==(3,11,16) and struct.calcsize('P')==8 else 1)"
+"%PY%" -c "import sys,struct,os; p=os.path.normcase(os.path.realpath(sys.base_prefix)); root=os.path.normcase(os.path.realpath(sys.argv[1])); ok=(sys.version_info[:3]==(3,11,16) and struct.calcsize('P')==8 and os.path.commonpath([p,root])==root); raise SystemExit(0 if ok else 1)" "%VENV%"
 if errorlevel 1 (
     echo [ERROR] Private Python validation failed.
     exit /b 1
@@ -265,13 +260,15 @@ if errorlevel 1 (
 exit /b 0
 
 :check_server_not_running
-if not exist "%PY%" exit /b 0
-"%PY%" -c "import socket; s=socket.socket(); s.settimeout(0.25); r=s.connect_ex(('127.0.0.1',42971)); s.close(); raise SystemExit(0 if r==0 else 1)" >nul 2>&1
-if not errorlevel 1 (
-    echo.
-    echo [ERROR] TCP port 42971 is currently in use.
-    echo The Face Color Match Python server may still be running.
-    echo Close Photoshop or wait for the server idle timeout, then run this installer again.
+if exist "%PY%" (
+    "%PY%" "%PAYLOAD%\install_runtime_files.py" --stop-server
+    if not errorlevel 1 exit /b 0
+)
+rem If the previous interpreter is broken, repair is safe only on a free port.
+powershell.exe -NoProfile -Command "$c=New-Object Net.Sockets.TcpClient; try { if ($c.ConnectAsync('127.0.0.1',42971).Wait(300)) { exit 1 }; exit 0 } catch { exit 0 } finally { $c.Dispose() }"
+if errorlevel 1 (
+    echo [ERROR] TCP port 42971 is occupied. No runtime files were updated.
+    echo Finish the running operation and retry the installer.
     exit /b 1
 )
 exit /b 0
@@ -339,6 +336,10 @@ echo.
 echo Installing/verifying YuNet face model by SHA-256...
 call :verify_hash "%FACE_OUT%" "%FACE_SHA256%"
 if errorlevel 1 (
+    call :copy_bundled_model
+)
+call :verify_hash "%FACE_OUT%" "%FACE_SHA256%"
+if errorlevel 1 (
     echo Downloading face_detection_yunet_2023mar.onnx...
     call :download_verified "%FACE_URL%" "%FACE_URL2%" "%FACE_TMP%" "%FACE_SHA256%" "YuNet face model"
     if errorlevel 1 exit /b 1
@@ -357,30 +358,47 @@ if errorlevel 1 (
 )
 exit /b 0
 
+:copy_bundled_model
+call :verify_hash "%PAYLOAD%\models\face_detection_yunet_2023mar.onnx" "%FACE_SHA256%"
+if errorlevel 1 exit /b 1
+copy /y "%PAYLOAD%\models\face_detection_yunet_2023mar.onnx" "%FACE_OUT%" >nul
+exit /b %errorlevel%
+
 :create_launcher
 echo.
 echo Creating runtime launcher...
 del /f /q "%LAUNCHER_TMP%" >nul 2>&1
 > "%LAUNCHER_TMP%" echo Option Explicit
 >>"%LAUNCHER_TMP%" echo On Error Resume Next
->>"%LAUNCHER_TMP%" echo.
 >>"%LAUNCHER_TMP%" echo Dim sh, fso, root, py, server, cmd
 >>"%LAUNCHER_TMP%" echo Set sh = CreateObject("WScript.Shell")
 >>"%LAUNCHER_TMP%" echo Set fso = CreateObject("Scripting.FileSystemObject")
->>"%LAUNCHER_TMP%" echo root = sh.ExpandEnvironmentStrings("%%LOCALAPPDATA%%") ^& "\JazzyScripts\FaceColorMatchRuntime"
->>"%LAUNCHER_TMP%" echo py = root ^& "\venv\Scripts\pythonw.exe"
->>"%LAUNCHER_TMP%" echo server = sh.Environment("PROCESS")("FACE_COLOR_MATCH_SERVER")
->>"%LAUNCHER_TMP%" echo If Len(server) = 0 Then WScript.Quit 2
->>"%LAUNCHER_TMP%" echo If Not fso.FileExists(py) Then WScript.Quit 3
->>"%LAUNCHER_TMP%" echo If Not fso.FileExists(server) Then WScript.Quit 4
+>>"%LAUNCHER_TMP%" echo root = fso.GetParentFolderName(WScript.ScriptFullName)
+>>"%LAUNCHER_TMP%" echo py = root ^& "\Scripts\pythonw.exe"
+>>"%LAUNCHER_TMP%" echo server = root ^& "\face-color-api.pyw"
+>>"%LAUNCHER_TMP%" echo If Not fso.FileExists(py) Then Fail "Private Python executable is missing", 3
+>>"%LAUNCHER_TMP%" echo If Not fso.FileExists(server) Then Fail "Installed Python module is missing", 4
+>>"%LAUNCHER_TMP%" echo sh.CurrentDirectory = root
+>>"%LAUNCHER_TMP%" echo sh.Environment("PROCESS")("PYTHONUTF8") = "1"
+>>"%LAUNCHER_TMP%" echo sh.Environment("PROCESS")("PYTHONIOENCODING") = "utf-8"
 >>"%LAUNCHER_TMP%" echo cmd = Chr(34) ^& py ^& Chr(34) ^& " " ^& Chr(34) ^& server ^& Chr(34)
+>>"%LAUNCHER_TMP%" echo Err.Clear
 >>"%LAUNCHER_TMP%" echo sh.Run cmd, 0, False
+>>"%LAUNCHER_TMP%" echo If Err.Number ^<^> 0 Then Fail "Could not start private Python", 5
 >>"%LAUNCHER_TMP%" echo WScript.Quit 0
+>>"%LAUNCHER_TMP%" echo Sub Fail(message, code)
+>>"%LAUNCHER_TMP%" echo     Dim stream
+>>"%LAUNCHER_TMP%" echo     If Not fso.FolderExists(root ^& "\tmp") Then fso.CreateFolder root ^& "\tmp"
+>>"%LAUNCHER_TMP%" echo     Set stream = fso.CreateTextFile(root ^& "\tmp\face-color-match-startup.json", True, False)
+>>"%LAUNCHER_TMP%" echo     stream.Write "{""status"":""error"",""message"":""" ^& message ^& """}"
+>>"%LAUNCHER_TMP%" echo     stream.Close
+>>"%LAUNCHER_TMP%" echo     WScript.Quit code
+>>"%LAUNCHER_TMP%" echo End Sub
 if not exist "%LAUNCHER_TMP%" (
     echo [ERROR] Temporary launcher was not created.
     exit /b 1
 )
-move /y "%LAUNCHER_TMP%" "%RUNTIME%\launcher.vbs" >nul 2>&1
+move /y "%LAUNCHER_TMP%" "%VENV%\launcher.vbs" >nul 2>&1
 if errorlevel 1 (
     echo [ERROR] launcher.vbs could not be activated.
     exit /b 1
