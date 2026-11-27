@@ -36,7 +36,7 @@ function faceColorMatchApplyHistory() {
 (function () {
     var APP = {
             name: "Face Color Match",
-            version: "0.22.35",
+            version: "0.22.36",
             apiFile: "face-color-api",
             apiHost: "127.0.0.1",
             apiPortSend: 42971,
@@ -626,37 +626,48 @@ function faceColorMatchApplyHistory() {
     function settingsDialog() {
         var temp = cloneObject(cfg.data),
             w = ui.createDialog(str.settings),
-            pGeneral = w.add("panel{orientation:'column',alignChildren:['fill','top'],spacing:7,margins:10}"),
-            folderButton = pGeneral.add("button", undefined, str.openPresetFolder),
-            previewRow = pGeneral.add("group{orientation:'row',alignChildren:['left','center'],spacing:5}"),
+            pCalculation = w.add("panel{orientation:'column',alignChildren:['fill','top'],spacing:8,margins:12}"),
+            lutRow = pCalculation.add("group{orientation:'row',alignChildren:['left','center'],spacing:8}"),
+            lutLabel = lutRow.add("statictext", undefined, str.lutPrecision),
+            lutChoice = lutRow.add("dropdownlist", undefined, [str.lutStandard, str.lutFast]),
+            previewRow = pCalculation.add("group{orientation:'row',alignChildren:['left','center'],spacing:8}"),
             previewLabel = previewRow.add("statictext", undefined, str.previewSize),
             previewEdit = previewRow.add("edittext", undefined, String(temp.previewSize)),
-            pSeries = pGeneral.add("panel{orientation:'column',alignChildren:['fill','top'],spacing:6,margins:8}"),
+            pSeries = w.add("panel{orientation:'column',alignChildren:['fill','top'],spacing:8,margins:12}"),
             useSeries = pSeries.add("checkbox", undefined, str.useSeriesConsensus),
             seriesByFolder = pSeries.add("checkbox", undefined, str.seriesByFolder),
-            seriesStatusRow = pSeries.add("group{orientation:'row',alignChildren:['left','center'],spacing:6}"),
+            seriesStatusRow = pSeries.add("group{orientation:'row',alignChildren:['left','center'],spacing:8}"),
             seriesStatusLabel = seriesStatusRow.add("statictext", undefined, str.seriesStatus),
             seriesStatusText = seriesStatusRow.add("statictext", undefined, str.seriesStatusLoading),
-            resetSeries = pSeries.add("button", undefined, str.resetSeries),
-            skip = pGeneral.add("checkbox", undefined, str.skipNoFace),
-            layerRow = pGeneral.add("group{orientation:'row',alignChildren:['left','center'],spacing:5}"),
+            seriesButtons = pSeries.add("group{orientation:'row',alignment:['right','top'],spacing:8}"),
+            resetSeries = seriesButtons.add("button", undefined, str.resetSeries),
+            pOutput = w.add("panel{orientation:'column',alignChildren:['fill','top'],spacing:8,margins:12}"),
+            layerRow = pOutput.add("group{orientation:'row',alignChildren:['left','center'],spacing:8}"),
             layerLabel = layerRow.add("statictext", undefined, str.layerName),
             layerEdit = layerRow.add("edittext", undefined, temp.layerName),
-            buttons = w.add("group{orientation:'row',alignChildren:['center','center'],spacing:10}"),
+            skip = pOutput.add("checkbox", undefined, str.skipNoFace),
+            buttons = w.add("group{orientation:'row',alignment:['right','top'],alignChildren:['center','center'],spacing:10}"),
             ok = buttons.add("button", undefined, str.ok, { name: "ok" }),
             cancel = buttons.add("button", undefined, str.cancel, { name: "cancel" });
 
-        pGeneral.text = str.general;
+        pCalculation.text = str.calculationPanel;
         pSeries.text = str.seriesPanel;
-        var lw = 165;
+        pOutput.text = str.outputPanel;
+        var lw = 150, fw = 250;
+        ui.setFixedWidth(lutLabel, lw);
         ui.setFixedWidth(previewLabel, lw);
         ui.setFixedWidth(layerLabel, lw);
-        folderButton.alignment = ["fill", "center"];
+        ui.setFixedWidth(seriesStatusLabel, lw);
+        ui.setFixedWidth(lutChoice, fw);
+        ui.setFixedWidth(layerEdit, fw);
+        ui.setFixedWidth(seriesStatusText, fw);
         ui.setFixedWidth(previewEdit, 80);
-        ui.setFixedWidth(layerEdit, 220);
-        ui.setFixedWidth(seriesStatusLabel, 110);
-        ui.setFixedWidth(seriesStatusText, 285);
+        ui.setFixedWidth(ok, 90);
+        ui.setFixedWidth(cancel, 90);
 
+        lutChoice.selection = Number(temp.skinLutSize) == 17 ? 1 : 0;
+        lutChoice.helpTip = str.lutPrecisionHelp;
+        previewEdit.helpTip = str.previewSizeHelp;
         useSeries.value = temp.useSeriesConsensus !== false;
         seriesByFolder.value = temp.seriesByFolder !== false;
         useSeries.helpTip = str.useSeriesConsensusHelp;
@@ -710,12 +721,6 @@ function faceColorMatchApplyHistory() {
         };
         refreshSeriesControls();
 
-        folderButton.onClick = function () {
-            var folder = new Folder(runtimeFolder().fsName + "/presets");
-            if (!ensureFolder(folder) || !folder.execute())
-                alert(str.settingsWriteError + "\n" + folder.fsName, APP.name, true);
-        };
-
         ok.onClick = function () {
             var preview = parseInt(previewEdit.text, 10),
                 layer = trim(layerEdit.text);
@@ -723,6 +728,7 @@ function faceColorMatchApplyHistory() {
             preview = Math.max(640, Math.min(3000, preview));
 
             temp.previewSize = preview;
+            temp.skinLutSize = lutChoice.selection && lutChoice.selection.index == 1 ? 17 : 33;
             temp.skipNoFace = !!skip.value;
             temp.useSeriesConsensus = !!useSeries.value;
             temp.seriesByFolder = !!seriesByFolder.value;
@@ -846,38 +852,14 @@ function faceColorMatchApplyHistory() {
         } catch (_) { }
     }
 
-    function architectureShortLabel(result) {
-        var diagnostics = result && result.diagnostics ? result.diagnostics : null,
-            architecture = diagnostics ? String(diagnostics.architecture_selected || "") : "",
-            wbSource = diagnostics ? String(diagnostics.wb_source || "") : "",
-            code = "", wbCode = "";
-        switch (architecture) {
-        case "white_balance": code = "WB"; break;
-        case "simple_residual": code = "R1"; break;
-        case "smooth_residual": code = "R2"; break;
-        case "semantic_residual": code = "SEM"; break;
-        case "refined_residual": code = "REF"; break;
-        case "identity": code = "I"; break;
-        default: if (architecture) code = architecture.toUpperCase(); break;
-        }
-        if (result && result.wb_curves) {
-            if (wbSource.indexOf("semantic-linear") >= 0) wbCode = "S";
-            else if (wbSource.indexOf("pooled") >= 0) wbCode = "P";
-        }
-        if (!code) return "";
-        if (result && result.tone_curves) code += "+T";
-        return "[" + code + (wbCode ? "/" + wbCode : "") + "]";
-    }
-
     function layerTitle(result) {
         var presetName = result && result.preset ? String(result.preset.name || "") : "",
             diagnostics = result && result.diagnostics ? result.diagnostics : null,
-            algorithmLabel = architectureShortLabel(result),
             prefix = "";
         if (diagnostics && diagnostics.delta_e_before !== undefined && diagnostics.delta_e_after !== undefined) {
             prefix = "ΔE " + oneDecimal(diagnostics.delta_e_before) + "→" + oneDecimal(diagnostics.delta_e_after) + " — ";
         }
-        return prefix + cfg.data.layerName + (algorithmLabel ? " " + algorithmLabel : "") +
+        return prefix + cfg.data.layerName +
             (presetName ? " — " + presetName : "");
     }
 
@@ -1538,6 +1520,7 @@ function faceColorMatchApplyHistory() {
                 preset_folder: data.presetFolder,
                 preset_id: data.selectedPresetId,
                 preview_size: parseInt(data.previewSize, 10) || 1400,
+                skin_lut_size: Number(data.skinLutSize) == 17 ? 17 : 33,
                 tone_transfer: Math.max(0, Math.min(100, parseInt(data.toneTransfer, 10) || 0)),
                 protection_bias: parseInt(data.protectionBias, 10) || 0,
                 neutral_protection: Math.max(0, Math.min(100, parseInt(data.neutralProtection, 10) || 0)),
@@ -1983,6 +1966,7 @@ function faceColorMatchApplyHistory() {
                 presetFolder: defaultPresetFolder(),
                 selectedPresetId: "",
                 previewSize: 1400,
+                skinLutSize: 33,
                 settingsVersion: SETTINGS_VERSION,
                 runtimeStorageInstalled: false,
                 strength: 100,
@@ -2012,6 +1996,7 @@ function faceColorMatchApplyHistory() {
                 )
             );
             d.settingsVersion = SETTINGS_VERSION;
+            d.skinLutSize = Number(d.skinLutSize) == 17 ? 17 : 33;
 
             if (isNaN(strengthValue)) strengthValue = 100;
             d.strength = Math.max(
@@ -2119,13 +2104,18 @@ function faceColorMatchApplyHistory() {
                 progressMatch: "Выравнивание цвета...",
                 progressAnalyzeFace: "Анализ лица и расчёт коррекции...",
                 progressCreateCurves: "Создание корректирующих слоёв...",
-                openPresetFolder: "Открыть папку пресетов",
                 presetMoveConflict: "В новой папке уже есть другой файл с таким именем. Перенос образцов остановлен:",
                 presetMoveFailed: "Не удалось скопировать и проверить образец. Исходные файлы сохранены:",
                 previewSize: "Размер анализа, px",
+                previewSizeHelp: "Максимальная сторона превью для анализа лица. Обычно достаточно 1400 px.",
+                lutPrecision: "Точность LUT",
+                lutStandard: "Стандартная (33³)",
+                lutFast: "Ускоренная (17³)",
+                lutPrecisionHelp: "33³ — обычная точность. 17³ — быстрее, но совпадение цвета может быть чуть менее точным. Защитные проверки сохраняются.",
                 skipNoFace: "Пропускать изображение, если лицо не найдено",
                 layerName: "Имя слоя",
-                general: "Общие настройки",
+                calculationPanel: "Расчёт",
+                outputPanel: "Результат",
                 seriesPanel: "Серия",
                 useSeriesConsensus: "Согласовывать баланс белого внутри серии",
                 useSeriesConsensusHelp: "Накапливать только глобальный WB-сдвиг обработанных файлов и использовать устойчивый consensus для единообразия серии. Данные живут только до перезапуска Python.",
@@ -2226,13 +2216,18 @@ function faceColorMatchApplyHistory() {
                 progressMatch: "Matching color...",
                 progressAnalyzeFace: "Analyzing face and fitting correction...",
                 progressCreateCurves: "Creating adjustment layers...",
-                openPresetFolder: "Open presets folder",
                 presetMoveConflict: "A different file with this name already exists in the new folder. Preset migration stopped:",
                 presetMoveFailed: "Could not copy and verify the preset. Original files were preserved:",
                 previewSize: "Analysis size, px",
+                previewSizeHelp: "Maximum preview dimension for face analysis. 1400 px is usually sufficient.",
+                lutPrecision: "LUT precision",
+                lutStandard: "Standard (33³)",
+                lutFast: "Fast (17³)",
+                lutPrecisionHelp: "33³ keeps the usual precision. 17³ is faster, but colour matching may be slightly less accurate. All safety checks stay enabled.",
                 skipNoFace: "Skip image when no face is found",
                 layerName: "Layer name",
-                general: "General settings",
+                calculationPanel: "Calculation",
+                outputPanel: "Result",
                 seriesPanel: "Series",
                 useSeriesConsensus: "Use white-balance consensus within a series",
                 useSeriesConsensusHelp: "Accumulate only the global WB shift from processed files and use a robust consensus for series consistency. Data lives only until Python restarts.",

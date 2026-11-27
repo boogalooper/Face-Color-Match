@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 APP_NAME = "Face Color Match"
-VERSION = "0.22.35"
+VERSION = "0.22.36"
 API_PROTOCOL = 1
 API_HOST = "127.0.0.1"
 API_RECEIVE_PORT = 42971
@@ -9077,6 +9077,11 @@ def _choose_smooth_skin_strength_validated(
 
 
 
+def _normalize_skin_lut_size(value: Any) -> int:
+    """Accept only the supported compact grid; preserve 33 for old clients."""
+    return 17 if value == 17 or value == "17" else 33
+
+
 def fit_smooth_match(
     fit_rows: List[Dict[str, Any]],
     validation_rows: List[Dict[str, Any]],
@@ -9092,8 +9097,10 @@ def fit_smooth_match(
     neutral_protection: float = 0.0,
     series_wb_prior: Optional[Dict[str, Any]] = None,
     defer_export: bool = False,
+    skin_lut_size: int = 33,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Fit the safest useful global/semantic colour-match architecture."""
+    skin_lut_size = _normalize_skin_lut_size(skin_lut_size)
     minimum_gain = float(np.clip(float(minimum_gain), 0.0, 2.0))
     tone_transfer = float(np.clip(float(tone_transfer), 0.0, 100.0))
     # Tone Transfer is deliberately outside architecture search. Colour
@@ -9373,7 +9380,7 @@ def fit_smooth_match(
 
     if skin_model is not None:
         simple_model = _simplify_skin_model(skin_model)
-        simple_lut = _build_smooth_skin_lut(simple_model, 1.0, 33)
+        simple_lut = _build_smooth_skin_lut(simple_model, 1.0, skin_lut_size)
         simple_strength, _ = _choose_smooth_skin_strength_validated(
             color_global_fit_rows,
             color_global_validation_rows,
@@ -9418,7 +9425,7 @@ def fit_smooth_match(
                         "refined": False,
             })
 
-        base_lut = _build_smooth_skin_lut(skin_model, 1.0, 33)
+        base_lut = _build_smooth_skin_lut(skin_model, 1.0, skin_lut_size)
         primary_skin_strength, skin_diag = _choose_smooth_skin_strength_validated(
             color_global_fit_rows,
             color_global_validation_rows,
@@ -9471,7 +9478,7 @@ def fit_smooth_match(
         "validation_gain": 0.0,
     }
     if semantic_skin_model is not None:
-        semantic_lut = _build_smooth_skin_lut(semantic_skin_model, 1.0, 33)
+        semantic_lut = _build_smooth_skin_lut(semantic_skin_model, 1.0, skin_lut_size)
         semantic_strength, _ = _choose_smooth_skin_strength_validated(
             color_global_fit_rows,
             color_global_validation_rows,
@@ -10185,6 +10192,7 @@ def fit_smooth_match(
     identity_diag["final"] = _skin_identity_check(identity_final_guard, identity_final_pixels)
 
     diagnostics = {
+        "skin_lut_size": skin_lut_size,
         "skin_identity_guard": identity_diag,
         "lut_geometry_detail": selected_candidate.get("lut_geometry_detail"),
         "neutral_geometry_detail": (neutral_lut_template or {}).get("neutral_geometry_detail"),
@@ -11959,6 +11967,7 @@ def _run_reference_hypothesis(
     protection_bias: float,
     neutral_protection: float,
     series_wb_prior: Optional[Dict[str, Any]] = None,
+    skin_lut_size: int = 33,
 ) -> Dict[str, Any]:
     datasets = prepared["datasets"]
     result, diagnostics = fit_smooth_match(
@@ -11976,6 +11985,7 @@ def _run_reference_hypothesis(
         neutral_protection=neutral_protection,
         series_wb_prior=series_wb_prior,
         defer_export=True,
+        skin_lut_size=skin_lut_size,
     )
     diagnostics["distribution_matching"] = bool(datasets.get("distribution_map"))
     diagnostics["distribution_zones"] = len({z for z, q in datasets.get("distribution_map", {})})
@@ -11996,6 +12006,7 @@ def command_match(message: Dict[str, Any]) -> Dict[str, Any]:
     minimum_gain = MINIMUM_STAGE_GAIN
 
     preview_size = int(message.get("preview_size", 1400) or 1400)
+    skin_lut_size = _normalize_skin_lut_size(message.get("skin_lut_size", 33))
     tone_transfer = float(np.clip(
         float(message.get("tone_transfer", 100.0) or 0.0), 0.0, 100.0
     ))
@@ -12078,6 +12089,7 @@ def command_match(message: Dict[str, Any]) -> Dict[str, Any]:
         hypothesis, target_model, full_rgb, minimum_gain,
         tone_transfer, protection_bias, neutral_protection,
         series_wb_prior=series_wb_prior,
+        skin_lut_size=skin_lut_size,
     )
     result = selected["result"]
     diagnostics = selected["diagnostics"]
