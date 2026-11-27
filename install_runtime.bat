@@ -3,7 +3,7 @@ setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0"
 
 set "INSTALLER_VERSION=3"
-set "SCRIPT_VERSION=0.22.34"
+set "SCRIPT_VERSION=0.22.35"
 set "RUNTIME=%LOCALAPPDATA%\JazzyScripts\FaceColorMatchRuntime"
 set "VENV=%RUNTIME%\venv"
 set "UV_DIR=%VENV%\uv"

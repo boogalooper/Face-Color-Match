@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 APP_NAME = "Face Color Match"
-VERSION = "0.22.34"
+VERSION = "0.22.35"
 API_PROTOCOL = 1
 API_HOST = "127.0.0.1"
 API_RECEIVE_PORT = 42971
@@ -30,7 +30,6 @@ API_REPLY_PORT = 42972
 IDLE_TIMEOUT_SECONDS = 30 * 60
 MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 MINIMUM_STAGE_GAIN = 0.1
-MAX_FULL_REFERENCE_ALTERNATIVES = 1
 MAX_REFERENCE_CLUSTERS = 3
 MIN_REFERENCE_CLUSTER_WEIGHT = 3
 MIN_REFERENCE_CLUSTER_MEMBERS = 2
@@ -11738,10 +11737,8 @@ def _reference_hypotheses_for_match(
 ) -> List[Dict[str, Any]]:
     """Expose the aggregate reference and retained source models as hypotheses.
 
-    The aggregate remains the default/stability baseline.  Individual stored
-    references are allowed to win only after a cheap preselection and then a
-    complete run through the same architecture/safety selector. Only one
-    challenger proceeds to that expensive stage.
+    All retained references and the aggregate participate in cheap per-image
+    preselection. Only its winner proceeds to full architecture/safety fitting.
     """
     aggregate = _reference_model_for_match(preset)
     hypotheses: List[Dict[str, Any]] = [{
@@ -11834,17 +11831,26 @@ def _quick_reference_correction_error(datasets: Dict[str, Any]) -> float:
     return float(_rows_color_error(rows) + 0.035 * movement)
 
 
-def _shortlist_reference_hypotheses(prepared: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _preselect_reference_hypothesis(prepared: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Choose one achievable colour fit before expensive architecture fitting.
+
+    Scores depend only on this image and the stored measurements, never on
+    the user sliders. Exact ties favour the aggregate, then a source cluster.
+    Non-finite estimates cannot displace a finite estimate; if none is finite,
+    retain the aggregate and let the unchanged full safety checks judge it.
+    """
     aggregate = next((item for item in prepared if item.get("kind") == "aggregate"), None)
     if aggregate is None:
         raise ApiError("The aggregated reference could not be matched to this face.",
                        "INSUFFICIENT_MATCH_DATA")
-    alternatives = sorted(
-        (item for item in prepared if item is not aggregate),
-        key=lambda item: (float(item["pre_score"]),
-                          0 if item.get("kind") == "cluster" else 1),
-    )
-    return [aggregate] + alternatives[:MAX_FULL_REFERENCE_ALTERNATIVES]
+    finite = [item for item in prepared if math.isfinite(float(item["pre_score"]))]
+    if not finite:
+        return aggregate
+    return min(finite, key=lambda item: (
+        float(item["pre_score"]),
+        0 if item.get("kind") == "aggregate" else 1,
+        0 if item.get("kind") == "cluster" else 1,
+    ))
 
 
 def _prepare_reference_hypothesis(
@@ -11919,7 +11925,7 @@ def _selected_architecture_score(diagnostics: Dict[str, Any]) -> float:
 
 
 def _export_match_result_assets(result: Dict[str, Any]) -> None:
-    """Export only the winning hypothesis; never send private LUT arrays to JSX."""
+    """Export the selected correction; never send private LUT arrays to JSX."""
     written = []
     updates = []
     try:
@@ -11942,19 +11948,6 @@ def _export_match_result_assets(result: Dict[str, Any]) -> None:
         info["path"] = str(cube)
         info["profile_path"] = str(profile)
         del info["_pending_lut"]
-
-
-def _cleanup_match_result_assets(result: Dict[str, Any]) -> None:
-    """Delete CUBE/ICC files produced for a reference hypothesis that lost."""
-    for key in ("neutral_lut", "skin_lut"):
-        info = result.get(key)
-        if not isinstance(info, dict):
-            continue
-        info.pop("_pending_lut", None)
-        for path_key in ("path", "profile_path"):
-            raw = str(info.get(path_key) or "")
-            if raw:
-                _safe_unlink(Path(raw))
 
 
 def _run_reference_hypothesis(
@@ -11993,58 +11986,6 @@ def _run_reference_hypothesis(
     candidate["diagnostics"] = diagnostics
     candidate["architecture_score"] = _selected_architecture_score(diagnostics)
     return candidate
-
-
-def _select_reference_hypothesis(
-    candidates: Sequence[Dict[str, Any]],
-) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
-    """Choose a cluster/individual reference only when it materially beats aggregate."""
-    if not candidates:
-        raise ApiError("No usable reference hypothesis was available.", "INSUFFICIENT_MATCH_DATA")
-    # Reference selection is anchored at Auto. User sliders may change only
-    # continuous correction amounts, never which reference hypothesis wins.
-    individual_prior = 0.055
-    cluster_prior = 0.035
-    stored_group_prior = 0.045
-    switch_threshold = 0.060
-
-    scored: List[Dict[str, Any]] = []
-    for candidate in candidates:
-        quality_penalty = 0.035 * len(candidate.get("quality_issues") or [])
-        consensus_penalty = float(np.clip(
-            0.020 * max(0.0, float(candidate.get("consensus_distance", 0.0) or 0.0) - 4.0),
-            0.0, 0.15,
-        ))
-        kind = str(candidate.get("kind") or "")
-        if kind == "aggregate":
-            prior = 0.0
-        elif kind == "cluster":
-            prior = cluster_prior
-        elif kind == "stored-group":
-            prior = stored_group_prior
-        else:
-            prior = individual_prior
-        score = (
-            float(candidate.get("architecture_score", float("inf")))
-            + prior + quality_penalty + consensus_penalty
-        )
-        item = candidate
-        item["hypothesis_score"] = score
-        item["hypothesis_prior"] = prior
-        item["quality_penalty"] = quality_penalty
-        item["consensus_penalty"] = consensus_penalty
-        scored.append(item)
-
-    aggregate = next((item for item in scored if item.get("kind") == "aggregate"), None)
-    best = min(scored, key=lambda item: float(item.get("hypothesis_score", float("inf"))))
-    if aggregate is not None and best is not aggregate:
-        aggregate_score = float(aggregate.get("hypothesis_score", float("inf")))
-        best_score = float(best.get("hypothesis_score", float("inf")))
-        if aggregate_score - best_score < switch_threshold:
-            best = aggregate
-    best["switch_threshold"] = switch_threshold
-    return best, scored
-
 
 
 def command_match(message: Dict[str, Any]) -> Dict[str, Any]:
@@ -12130,39 +12071,26 @@ def command_match(message: Dict[str, Any]) -> Dict[str, Any]:
         # state is retained so re-enabling is reversible; Reset is explicit.
         series_wb_prior = _compute_series_wb_consensus([])
 
-    # Full architecture fitting is bounded independently of preset size.
-    # Approximate held-out colour correction chooses one challenger; the
-    # aggregate remains the stability baseline in the full safety selector.
-    finalists = _shortlist_reference_hypotheses(prepared)
-    completed: List[Dict[str, Any]] = []
-    for hypothesis in finalists:
-        try:
-            completed.append(_run_reference_hypothesis(
-                hypothesis, target_model, full_rgb, minimum_gain,
-                tone_transfer, protection_bias, neutral_protection,
-                series_wb_prior=series_wb_prior,
-            ))
-        except ApiError:
-            if hypothesis.get("kind") == "aggregate":
-                raise
-            continue
-
-    selected, scored_hypotheses = _select_reference_hypothesis(completed)
+    # Select from cheap held-out estimates, then fully fit exactly one winner.
+    # All colour architecture, skin and export safety checks remain unchanged.
+    hypothesis = _preselect_reference_hypothesis(prepared)
+    selected = _run_reference_hypothesis(
+        hypothesis, target_model, full_rgb, minimum_gain,
+        tone_transfer, protection_bias, neutral_protection,
+        series_wb_prior=series_wb_prior,
+    )
     result = selected["result"]
     diagnostics = selected["diagnostics"]
-    for candidate in completed:
-        if candidate is not selected:
-            _cleanup_match_result_assets(candidate.get("result") or {})
 
     _export_match_result_assets(result)
 
     diagnostics["reference_hypothesis_selected"] = str(selected.get("kind") or "aggregate")
     diagnostics["reference_hypothesis_label"] = str(selected.get("label") or "aggregate")
     diagnostics["reference_hypothesis_index"] = int(selected.get("index", -1))
-    diagnostics["reference_hypothesis_count"] = int(len(completed))
-    diagnostics["reference_preselection"] = "regularized-colour-holdout"
+    diagnostics["reference_hypothesis_count"] = 1
+    diagnostics["reference_preselection"] = "regularized-colour-holdout-single"
     diagnostics["reference_hypothesis_prepared"] = int(len(prepared))
-    diagnostics["reference_hypothesis_full_limit"] = 1 + MAX_FULL_REFERENCE_ALTERNATIVES
+    diagnostics["reference_hypothesis_full_limit"] = 1
     diagnostics["reference_hypothesis_available"] = int(len(hypotheses))
     cluster_hypotheses = [item for item in hypotheses if item.get("kind") == "cluster"]
     diagnostics["reference_cluster_available"] = int(len(cluster_hypotheses))
@@ -12176,9 +12104,6 @@ def command_match(message: Dict[str, Any]) -> Dict[str, Any]:
     diagnostics["series_wb_state_inliers"] = int(series_wb_prior.get("inlier_count", 0) or 0)
     diagnostics["series_wb_state_mix"] = round(float(series_wb_prior.get("mix", 0.0) or 0.0), 4)
     diagnostics["series_wb_state_dispersion"] = round(float(series_wb_prior.get("dispersion", 0.0) or 0.0), 5)
-    diagnostics["reference_hypothesis_switch_threshold"] = round(float(
-        selected.get("switch_threshold", 0.0) or 0.0
-    ), 4)
     diagnostics["reference_hypotheses"] = [
         {
             "kind": str(item.get("kind") or ""),
@@ -12198,10 +12123,9 @@ def command_match(message: Dict[str, Any]) -> Dict[str, Any]:
             "cluster_relative_gain": round(float(item.get("cluster_relative_gain", 0.0) or 0.0), 4),
             "architecture": str((item.get("diagnostics") or {}).get("architecture_selected") or ""),
             "architecture_score": round(float(item.get("architecture_score", 0.0) or 0.0), 4),
-            "hypothesis_score": round(float(item.get("hypothesis_score", 0.0) or 0.0), 4),
-            "selected": bool(item.get("kind") == selected.get("kind") and item.get("index") == selected.get("index")),
+            "selected": True,
         }
-        for item in scored_hypotheses
+        for item in [selected]
     ]
 
     return {
